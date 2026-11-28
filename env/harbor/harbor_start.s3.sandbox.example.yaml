@@ -1,0 +1,39 @@
+agent_name: harbor
+container:
+  workdir: /work
+  runner_entrypoint:
+    source: ./runner.py
+    target: /work/safactory/runner.py
+    command: /opt/harbor-env/bin/python /work/safactory/runner.py
+  result_mode: json
+  env:
+    HARBOR_TELEMETRY: "0"
+    PYTHONDONTWRITEBYTECODE: "1"
+    PYTHONUNBUFFERED: "1"
+    SAFACTORY_DOCKER_MODE: sandbox
+    DOCKER_HOST: unix:///var/run/docker.sock
+sandbox:
+  embedded_files:
+    - source: ./input_bundle.py
+      target: /opt/safactory-harbor/input_bundle.py
+    - source: ./templates/harbor_template.s3.sandbox.yaml
+      target: /opt/safactory-harbor/templates/harbor_template.s3.sandbox.yaml
+  command_port: 44772
+  resource:
+    cpu: "4"
+    memory: 16Gi
+  extensions:
+    runtimeClassName: sysbox-runc
+  volumes:
+    - name: project-default-afs
+      subPath: harbor/shared-release/bin
+      mountPath: /work/safactory/harbor-bundle/bin
+      readOnly: true
+    - name: project-default-afs
+      subPath: harbor/shared-release/shared-images
+      mountPath: /work/safactory/harbor-bundle/shared-images
+      readOnly: true
+    - name: project-default-afs
+      subPath: results
+      mountPath: /sandbox-data/results
+      readOnly: false

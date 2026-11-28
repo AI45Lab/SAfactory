@@ -1,0 +1,17 @@
+environments:
+  - env_name: harbor
+    env_image: registry.h.pjlab.org.cn/ailab-evobox-evobox_cpu/benches:safactory-harbor-runtime-v0.25.0-opencode-mount
+    env_num: 1
+    dataset: ./datasets/s3-smoke.example.jsonl
+    env_params:
+      bundle_source:
+        type: s3
+        profile: harbor-demo
+      bundle_root: /work/safactory/harbor-bundle
+      profile_subdir: harbor-runtime-profile
+      shared_images_subdir: shared-images
+      image_load_mode: task
+      harbor_template: /opt/safactory-harbor/templates/harbor_template.s3.sandbox.yaml
+      reward_source: runner
+      reward_key: reward
+      timeout_s: 1800

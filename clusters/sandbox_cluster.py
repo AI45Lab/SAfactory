@@ -7,7 +7,7 @@ import shlex
 import time
 from dataclasses import dataclass, field
 from datetime import timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from threading import Event
 from typing import Any, Dict, Mapping
 from urllib.parse import urlsplit
@@ -20,8 +20,43 @@ from manager.simulation_config import _build_sandbox_network_policy, _normalize_
 from manager.types import PoolEntry
 
 from .base import ClusterBackend, RuntimeConfigurationError
+from .protected_execd import create_protected_execd_transport, protected_execd_url
 
 log = logging.getLogger("clusters.sandbox_cluster")
+
+
+def _validate_harbor_s3_volumes(bundle_root: Any, cfg: Mapping[str, Any]) -> None:
+    root = PurePosixPath(bundle_root) if isinstance(bundle_root, str) else PurePosixPath()
+    if (
+        not root.is_relative_to("/work") or root == PurePosixPath("/work")
+        or ".." in root.parts or str(root) != bundle_root or "\0" in str(root)
+    ):
+        raise RuntimeConfigurationError("Harbor S3 bundle_root must be a normalized directory below /work")
+
+    required = {
+        root / "bin": True,
+        root / "shared-images": True,
+        PurePosixPath(cfg["result_artifact_root"]): False,
+    }
+    volumes = cfg["volumes"]
+    mounts = {
+        PurePosixPath(str(volume.get("mountPath") or "")): volume.get("readOnly", False)
+        for volume in volumes
+    }
+    if len(volumes) != len(required) or mounts != required:
+        raise RuntimeConfigurationError(
+            "Harbor S3 volumes must mount only bundle_root/bin and bundle_root/shared-images read-only "
+            "and /sandbox-data/results read-write"
+        )
+    for volume in volumes:
+        subpath = volume.get("subPath")
+        source = PurePosixPath(subpath) if isinstance(subpath, str) else PurePosixPath()
+        if (
+            not source.parts or source.is_absolute() or ".." in source.parts
+            or subpath != subpath.strip() or "\\" in subpath or "\0" in subpath
+            or (volume.get("name") or "project-default-afs") not in ("project-default-afs", "shared")
+        ):
+            raise RuntimeConfigurationError("Harbor S3 volumes must use relative AFS subPaths")
 
 
 def sandbox_results_setup_command(result_dir: str) -> str:
@@ -87,8 +122,18 @@ class SandboxRuntimeHandle:
     cancel_timeout_s: float = 10.0
     _active_commands: set[asyncio.Task] = field(default_factory=set, repr=False)
     _closed: bool = False
+    _protected_endpoint: tuple[int, Any] | None = field(default=None, repr=False)
+
+    @property
+    def protected_execd(self) -> bool:
+        return self._protected_endpoint is not None
 
     def get_endpoint(self, port: int) -> Any:
+        if self._protected_endpoint is not None:
+            command_port, endpoint = self._protected_endpoint
+            if port != command_port:
+                raise ValueError("Protected Sandbox only exposes its configured execd port")
+            return endpoint
         return self._service.get_sandbox_endpoint(
             self.id, port, self._connection.use_server_proxy,
         )
@@ -106,7 +151,10 @@ class SandboxRuntimeHandle:
                 timeout=self.cancel_timeout_s + 1.0,
             )
         finally:
-            await self._connection.close_transport_if_owned()
+            if self.protected_execd:
+                await self._connection.transport.aclose()
+            else:
+                await self._connection.close_transport_if_owned()
 
 
 async def run_sandbox_command(sandbox: Any, command: str, *, timeout_s: float) -> SandboxCommandOutput:
@@ -205,6 +253,9 @@ class SandboxClusterBackend(ClusterBackend):
         group_id: str,
     ) -> PoolEntry:
         cfg = self._config_for_env(env_name)
+        source = env_params.get("bundle_source")
+        if env_name == "harbor" and isinstance(source, Mapping) and source.get("type") == "s3":
+            _validate_harbor_s3_volumes(env_params.get("bundle_root"), cfg)
         run_command = str(cfg.get("run_command") or "").strip()
         if not run_command:
             raise ValueError(f"Sandbox run_command is required for agent {env_name!r}")
@@ -626,53 +677,64 @@ class SandboxClusterBackend(ClusterBackend):
         connection = connection if connection is not None else self._connection
         if connection is None:
             raise RuntimeError("Sandbox connection is not initialized")
-        service = AdapterFactorySync(connection).create_sandbox_service()
-        # SandboxSync.connect hardcodes 44772 and also resolves an unused
-        # egress endpoint on 18080. Connect the required execd services directly
-        # so DeepEnv only needs the configured command port declared.
-        endpoint = await asyncio.to_thread(
-            service.get_sandbox_endpoint,
-            sandbox_id,
-            int(cfg.get("command_port", 44772) or 44772),
-            connection.use_server_proxy,
-        )
-        # DeepEnv can return an absolute proxy URL. SDK service adapters prepend
-        # connection.protocol themselves, so supply a scheme-free endpoint.
-        protocol = connection.protocol
-        if "://" in endpoint.endpoint:
-            parsed = urlsplit(endpoint.endpoint)
-            if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-                raise ValueError("Sandbox execd endpoint must use http or https")
-            endpoint = endpoint.model_copy(update={
-                "endpoint": parsed.netloc + parsed.path,
-            })
-            protocol = parsed.scheme
-        # Each instance owns its async transport. Cancelling or closing one
-        # command must neither occupy lifecycle threads nor close another instance.
-        runtime_connection = ConnectionConfig(
-            domain=connection.domain,
-            protocol=protocol,
-            api_key=connection.api_key,
-            headers=dict(connection.headers),
-            request_timeout=connection.request_timeout,
-            use_server_proxy=connection.use_server_proxy,
-        ).with_transport_if_missing()
-        factory = AdapterFactory(runtime_connection)
-        sandbox = SandboxRuntimeHandle(
-            id=sandbox_id,
-            commands=factory.create_command_service(endpoint),
-            files=factory.create_filesystem_service(endpoint),
-            _service=service,
-            _connection=runtime_connection,
-            cancel_timeout_s=float(cfg.get("cancel_timeout_s", 10.0)),
-        )
-        if bool(cfg.get("skip_health_check", False)):
-            return sandbox
-        health = factory.create_health_service(endpoint)
-        timeout_s = float(cfg.get("request_timeout_s", 60.0) or 60.0)
-        deadline = time.monotonic() + timeout_s
-        last_error: Exception | None = None
+
+        command_port = int(cfg.get("command_port", 44772) or 44772)
+        protected = cfg.get("protected_execd")
+        protected_endpoint = None
+        service = None
+        transport = None
+        runtime_connection = None
         try:
+            if protected:
+                from opensandbox.models.sandboxes import SandboxEndpoint
+
+                url = protected_execd_url(protected, sandbox_id, command_port)
+                protected_endpoint = (command_port, SandboxEndpoint(endpoint=url))
+                endpoint = SandboxEndpoint(endpoint=url.removeprefix("https://"))
+                transport = create_protected_execd_transport(protected)
+                runtime_connection = ConnectionConfig(
+                    protocol="https", request_timeout=connection.request_timeout, transport=transport,
+                )
+            else:
+                # Resolve only the configured execd port. SandboxSync.connect
+                # hardcodes 44772 and resolves an unused egress endpoint too.
+                service = AdapterFactorySync(connection).create_sandbox_service()
+                endpoint = await asyncio.to_thread(
+                    service.get_sandbox_endpoint, sandbox_id, command_port, connection.use_server_proxy,
+                )
+                # SDK adapters prepend the protocol even for absolute proxy URLs.
+                protocol = connection.protocol
+                if "://" in endpoint.endpoint:
+                    parsed = urlsplit(endpoint.endpoint)
+                    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                        raise ValueError("Sandbox execd endpoint must use http or https")
+                    endpoint = endpoint.model_copy(update={"endpoint": parsed.netloc + parsed.path})
+                    protocol = parsed.scheme
+                runtime_connection = ConnectionConfig(
+                    domain=connection.domain,
+                    protocol=protocol,
+                    api_key=connection.api_key,
+                    headers=dict(connection.headers),
+                    request_timeout=connection.request_timeout,
+                    use_server_proxy=connection.use_server_proxy,
+                ).with_transport_if_missing()
+
+            factory = AdapterFactory(runtime_connection)
+            sandbox = SandboxRuntimeHandle(
+                id=sandbox_id,
+                commands=factory.create_command_service(endpoint),
+                files=factory.create_filesystem_service(endpoint),
+                _service=service,
+                _connection=runtime_connection,
+                cancel_timeout_s=float(cfg.get("cancel_timeout_s", 10.0)),
+                _protected_endpoint=protected_endpoint,
+            )
+            if not protected and cfg.get("skip_health_check", False):
+                return sandbox
+            health = factory.create_health_service(endpoint)
+            timeout_s = float(cfg.get("request_timeout_s", 60.0) or 60.0)
+            deadline = time.monotonic() + timeout_s
+            last_error: Exception | None = None
             while time.monotonic() < deadline:
                 try:
                     if await asyncio.wait_for(
@@ -685,7 +747,10 @@ class SandboxClusterBackend(ClusterBackend):
                 await asyncio.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
             raise TimeoutError(f"Sandbox {sandbox_id} execd was not ready within {timeout_s:.1f}s") from last_error
         except (Exception, asyncio.CancelledError):
-            await sandbox.close()
+            if transport is not None:
+                await transport.aclose()
+            elif runtime_connection is not None:
+                await runtime_connection.close_transport_if_owned()
             raise
 
     async def _prepare_instance(self, sandbox: Any, cfg: Dict[str, Any]) -> tuple[str, str]:
