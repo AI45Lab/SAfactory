@@ -15,6 +15,7 @@ from contextvars import ContextVar
 from pathlib import Path, PurePosixPath
 from threading import Event
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from clusters.protected_execd import MAX_PLAN_BYTES, delete_private_plan, write_private_plan
@@ -122,14 +123,16 @@ class SandboxInputPreparer:
                 if remaining <= 0:
                     raise TimeoutError
                 stage = "download"
-                command = shlex.join([
+                command_args = [
                     _INPUT_PYTHON, "-I", _INPUT_SCRIPT,
                     "--plan", path, "--plan-sha256", hashlib.sha256(plan).hexdigest(),
                     "--session-id", request.session_id, "--attempt-id", attempt,
                     "--task-id", task_id, "--profile-subdir", profile_subdir,
                     "--bundle-root", str(root), "--timeout-s", str(remaining),
-                ])
-                output = await run_sandbox_command(sandbox, command, timeout_s=remaining)
+                ]
+                if urlsplit(profile["endpoint_url"]).scheme == "http":
+                    command_args.append("--allow-http")
+                output = await run_sandbox_command(sandbox, shlex.join(command_args), timeout_s=remaining)
                 if output.exit_code != 0:
                     detail = output.stderr.strip()
                     if detail == "input download deadline or authorization expired":

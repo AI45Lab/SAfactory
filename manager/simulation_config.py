@@ -217,7 +217,7 @@ def normalize_input_storage(value: Any) -> Dict[str, Any]:
         try:
             parsed = urlsplit(endpoint) if isinstance(endpoint, str) else None
             valid_endpoint = (
-                parsed and parsed.scheme == "https" and parsed.hostname and parsed.port != 0
+                parsed and parsed.scheme in {"http", "https"} and parsed.hostname and parsed.port != 0
                 and parsed.username is None and parsed.password is None and parsed.path in {"", "/"}
                 and re.fullmatch(r"[a-z0-9._:-]+", parsed.hostname)
                 and not re.search(r"[\s\\?#\x00-\x1f\x7f]", endpoint)
@@ -225,7 +225,7 @@ def normalize_input_storage(value: Any) -> Dict[str, Any]:
         except ValueError:
             valid_endpoint = False
         if not valid_endpoint:
-            raise ValueError(f"{context}.endpoint_url must be an HTTPS origin without credentials")
+            raise ValueError(f"{context}.endpoint_url must be an HTTP or HTTPS origin without credentials")
         bucket = profile.get("bucket")
         if (not isinstance(bucket, str) or not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket)
                 or ".." in bucket):

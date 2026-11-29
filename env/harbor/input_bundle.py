@@ -223,8 +223,8 @@ def download_bundle(
 ) -> dict[str, Any]:
     """Validate, download into a private staging tree, then atomically publish.
 
-    ``allow_http`` is only an explicit local-test injection; the CLI requires
-    HTTPS. The plan file is removed on every exit, including validation errors.
+    HTTP requires explicit opt-in via ``allow_http``. The plan file is removed
+    on every exit, including validation errors.
     """
     plan_path = Path(plan_path)
     started = time.monotonic()
@@ -481,6 +481,7 @@ def main() -> int:
     parser.add_argument("--bundle-root", type=Path, required=True)
     parser.add_argument("--timeout-s", type=float, default=900)
     parser.add_argument("--concurrency", type=int, default=4)
+    parser.add_argument("--allow-http", action="store_true", help="Allow an HTTP S3 endpoint")
     args = parser.parse_args()
     cancelled = threading.Event()
     def stop(_signum, _frame):
@@ -491,7 +492,7 @@ def main() -> int:
         receipt = download_bundle(args.plan, plan_sha256=args.plan_sha256,
             session_id=args.session_id, attempt_id=args.attempt_id, task_id=args.task_id,
             bundle_root=args.bundle_root, timeout_s=args.timeout_s,
-            concurrency=args.concurrency, cancel_event=cancelled,
+            concurrency=args.concurrency, allow_http=args.allow_http, cancel_event=cancelled,
             profile_subdir=args.profile_subdir)
         print(json.dumps(receipt, sort_keys=True), flush=True)
         return 0
