@@ -18,7 +18,7 @@ from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from clusters.protected_execd import MAX_PLAN_BYTES, delete_private_plan, write_private_plan
+from clusters.sandbox_input_plan import MAX_PLAN_BYTES, delete_private_plan, write_private_plan
 from clusters.sandbox_cluster import run_sandbox_command, sandbox_results_setup_command
 
 from .episode_common import (
@@ -81,8 +81,6 @@ class SandboxInputPreparer:
         if profile is None:
             raise InputPreparationError("request", "unknown_s3_profile")
         sandbox = lease.runtime_handle
-        if not getattr(sandbox, "protected_execd", False):
-            raise InputPreparationError("request", "protected_execd_required")
 
         dataset = params.get("dataset")
         task_id = dataset.get("task_id") if isinstance(dataset, dict) else None

@@ -20,7 +20,6 @@ from manager.simulation_config import _build_sandbox_network_policy, _normalize_
 from manager.types import PoolEntry
 
 from .base import ClusterBackend, RuntimeConfigurationError
-from .protected_execd import create_protected_execd_transport, protected_execd_url
 
 log = logging.getLogger("clusters.sandbox_cluster")
 
@@ -122,18 +121,8 @@ class SandboxRuntimeHandle:
     cancel_timeout_s: float = 10.0
     _active_commands: set[asyncio.Task] = field(default_factory=set, repr=False)
     _closed: bool = False
-    _protected_endpoint: tuple[int, Any] | None = field(default=None, repr=False)
-
-    @property
-    def protected_execd(self) -> bool:
-        return self._protected_endpoint is not None
 
     def get_endpoint(self, port: int) -> Any:
-        if self._protected_endpoint is not None:
-            command_port, endpoint = self._protected_endpoint
-            if port != command_port:
-                raise ValueError("Protected Sandbox only exposes its configured execd port")
-            return endpoint
         return self._service.get_sandbox_endpoint(
             self.id, port, self._connection.use_server_proxy,
         )
@@ -151,10 +140,7 @@ class SandboxRuntimeHandle:
                 timeout=self.cancel_timeout_s + 1.0,
             )
         finally:
-            if self.protected_execd:
-                await self._connection.transport.aclose()
-            else:
-                await self._connection.close_transport_if_owned()
+            await self._connection.close_transport_if_owned()
 
 
 async def run_sandbox_command(sandbox: Any, command: str, *, timeout_s: float) -> SandboxCommandOutput:
@@ -679,45 +665,31 @@ class SandboxClusterBackend(ClusterBackend):
             raise RuntimeError("Sandbox connection is not initialized")
 
         command_port = int(cfg.get("command_port", 44772) or 44772)
-        protected = cfg.get("protected_execd")
-        protected_endpoint = None
         service = None
-        transport = None
         runtime_connection = None
         try:
-            if protected:
-                from opensandbox.models.sandboxes import SandboxEndpoint
-
-                url = protected_execd_url(protected, sandbox_id, command_port)
-                protected_endpoint = (command_port, SandboxEndpoint(endpoint=url))
-                endpoint = SandboxEndpoint(endpoint=url.removeprefix("https://"))
-                transport = create_protected_execd_transport(protected)
-                runtime_connection = ConnectionConfig(
-                    protocol="https", request_timeout=connection.request_timeout, transport=transport,
-                )
-            else:
-                # Resolve only the configured execd port. SandboxSync.connect
-                # hardcodes 44772 and resolves an unused egress endpoint too.
-                service = AdapterFactorySync(connection).create_sandbox_service()
-                endpoint = await asyncio.to_thread(
-                    service.get_sandbox_endpoint, sandbox_id, command_port, connection.use_server_proxy,
-                )
-                # SDK adapters prepend the protocol even for absolute proxy URLs.
-                protocol = connection.protocol
-                if "://" in endpoint.endpoint:
-                    parsed = urlsplit(endpoint.endpoint)
-                    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-                        raise ValueError("Sandbox execd endpoint must use http or https")
-                    endpoint = endpoint.model_copy(update={"endpoint": parsed.netloc + parsed.path})
-                    protocol = parsed.scheme
-                runtime_connection = ConnectionConfig(
-                    domain=connection.domain,
-                    protocol=protocol,
-                    api_key=connection.api_key,
-                    headers=dict(connection.headers),
-                    request_timeout=connection.request_timeout,
-                    use_server_proxy=connection.use_server_proxy,
-                ).with_transport_if_missing()
+            # Resolve only the configured execd port. SandboxSync.connect
+            # hardcodes 44772 and resolves an unused egress endpoint too.
+            service = AdapterFactorySync(connection).create_sandbox_service()
+            endpoint = await asyncio.to_thread(
+                service.get_sandbox_endpoint, sandbox_id, command_port, connection.use_server_proxy,
+            )
+            # SDK adapters prepend the protocol even for absolute proxy URLs.
+            protocol = connection.protocol
+            if "://" in endpoint.endpoint:
+                parsed = urlsplit(endpoint.endpoint)
+                if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                    raise ValueError("Sandbox execd endpoint must use http or https")
+                endpoint = endpoint.model_copy(update={"endpoint": parsed.netloc + parsed.path})
+                protocol = parsed.scheme
+            runtime_connection = ConnectionConfig(
+                domain=connection.domain,
+                protocol=protocol,
+                api_key=connection.api_key,
+                headers=dict(connection.headers),
+                request_timeout=connection.request_timeout,
+                use_server_proxy=connection.use_server_proxy,
+            ).with_transport_if_missing()
 
             factory = AdapterFactory(runtime_connection)
             sandbox = SandboxRuntimeHandle(
@@ -727,9 +699,8 @@ class SandboxClusterBackend(ClusterBackend):
                 _service=service,
                 _connection=runtime_connection,
                 cancel_timeout_s=float(cfg.get("cancel_timeout_s", 10.0)),
-                _protected_endpoint=protected_endpoint,
             )
-            if not protected and cfg.get("skip_health_check", False):
+            if cfg.get("skip_health_check", False):
                 return sandbox
             health = factory.create_health_service(endpoint)
             timeout_s = float(cfg.get("request_timeout_s", 60.0) or 60.0)
@@ -747,9 +718,7 @@ class SandboxClusterBackend(ClusterBackend):
                 await asyncio.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
             raise TimeoutError(f"Sandbox {sandbox_id} execd was not ready within {timeout_s:.1f}s") from last_error
         except (Exception, asyncio.CancelledError):
-            if transport is not None:
-                await transport.aclose()
-            elif runtime_connection is not None:
+            if runtime_connection is not None:
                 await runtime_connection.close_transport_if_owned()
             raise
 

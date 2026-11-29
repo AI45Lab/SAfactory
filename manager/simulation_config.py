@@ -13,7 +13,6 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from clusters.protected_execd import normalize_protected_execd
 from core.http.gateway_urls import job_sessions_url
 
 from .types import SimulationRunConfig
@@ -180,8 +179,6 @@ def _sandbox_config_section(cfg: Dict[str, Any]) -> Dict[str, Any]:
             raise ValueError(f"sandbox.{key} is not supported; use global sandbox.network.allow/deny")
     if "network" in section:
         section["network"] = _normalize_sandbox_network(section["network"])
-    if "protected_execd" in section:
-        section["protected_execd"] = normalize_protected_execd(section["protected_execd"])
     return _canonicalize_sandbox_input(section)
 
 
@@ -331,6 +328,8 @@ def _canonicalize_sandbox_input(
     normalized = dict(section or {})
     if "input_storage" in normalized:
         raise ValueError(f"input_storage{context} must be configured at the top level of --sandbox-config")
+    if "protected_execd" in normalized:
+        raise ValueError(f"sandbox.protected_execd{context} is no longer supported; remove it")
     if "creation_mode" in normalized:
         raise ValueError(
             f"sandbox.creation_mode{context} is no longer supported; remove it: "
@@ -370,11 +369,7 @@ def _normalize_sandbox_config(
     for key in ("network", "network_policy", "networkPolicy"):
         if key in agent_cfg:
             raise ValueError(f"agent sandbox.{key} is not supported; network policy must be configured globally")
-    if "protected_execd" in agent_cfg:
-        raise ValueError("agent sandbox.protected_execd must be configured globally")
     merged = {**_SANDBOX_DEFAULT_CONFIG, **global_cfg, **agent_cfg}
-    if "protected_execd" in global_cfg:
-        merged["protected_execd"] = normalize_protected_execd(global_cfg["protected_execd"])
     for key in ("env", "resource", "extensions", "metadata"):
         base, override = global_cfg.get(key) or {}, agent_cfg.get(key) or {}
         if not isinstance(base, dict) or not isinstance(override, dict):
@@ -1076,7 +1071,7 @@ def _normalize_agent_start_sandbox(
         sandbox["volumes"] = list(raw_volumes)
     # Shared by Docker/RJob parsing; Sandbox's effective-config validation rejects
     # local network overrides. Preserve even null so it cannot be silently ignored.
-    for key in ("network", "network_policy", "networkPolicy", "protected_execd"):
+    for key in ("network", "network_policy", "networkPolicy"):
         if key in raw:
             sandbox[key] = raw[key]
     if "metadata" in raw:

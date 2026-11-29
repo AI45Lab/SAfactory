@@ -1,9 +1,4 @@
-"""Authenticated execd transport and ephemeral, private download-plan delivery.
-
-The HTTPS gateway and its authorization / no-bypass network policy must be
-deployed separately. This module does not make the platform's public proxy
-authenticated merely by adding a header.
-"""
+"""Ephemeral S3 download-plan delivery through ordinary execd services."""
 
 from __future__ import annotations
 
@@ -12,18 +7,13 @@ import hashlib
 import logging
 import re
 import shlex
-import ssl
 import uuid
 from contextvars import ContextVar
-from pathlib import Path, PurePosixPath
-from typing import Any, Mapping
-from urllib.parse import urlsplit
-
-import httpx
+from pathlib import PurePosixPath
+from typing import Any
 
 PLAN_ROOT = PurePosixPath("/run/safactory-inputs")
 MAX_PLAN_BYTES = 8 * 1024 * 1024
-_CONFIG_KEYS = {"base_url", "ca_file", "client_cert_file", "client_key_file"}
 _private_upload: ContextVar[bool] = ContextVar("private_plan_upload", default=False)
 
 
@@ -41,68 +31,9 @@ for _logger_name in (
     logging.getLogger(_logger_name).addFilter(_PrivateUploadLogFilter())
 
 
-def normalize_protected_execd(value: Any) -> dict[str, str]:
-    """Validate an optional, explicit mTLS gateway configuration."""
-    if value is None or value == {}:
-        return {}
-    if not isinstance(value, Mapping):
-        raise ValueError("sandbox.protected_execd must be a mapping")
-    if set(value) != _CONFIG_KEYS:
-        raise ValueError(
-            "sandbox.protected_execd requires exactly base_url, ca_file, "
-            "client_cert_file and client_key_file"
-        )
-    base_url = value["base_url"]
-    if not isinstance(base_url, str) or any(char.isspace() or ord(char) < 32 for char in base_url):
-        raise ValueError("sandbox.protected_execd.base_url must be an HTTPS URL")
-    try:
-        parsed = urlsplit(base_url)
-        valid = (
-            parsed.scheme == "https" and parsed.hostname and parsed.port != 0
-            and not parsed.username and not parsed.password
-            and not parsed.query and not parsed.fragment
-            and "\\" not in base_url
-            and re.fullmatch(r"(?:/[A-Za-z0-9._~-]+)*/?", parsed.path) is not None
-            and all(part not in {".", ".."} for part in parsed.path.split("/"))
-        )
-    except ValueError:
-        valid = False
-    if not valid:
-        raise ValueError("sandbox.protected_execd.base_url must be HTTPS without credentials, query or fragment")
-    normalized = {"base_url": base_url.rstrip("/")}
-    for key in ("ca_file", "client_cert_file", "client_key_file"):
-        raw = value[key]
-        if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
-            raise ValueError(f"sandbox.protected_execd.{key} must name a certificate file")
-        path = Path(raw).expanduser()
-        if not path.is_absolute() or not path.is_file():
-            raise ValueError(f"sandbox.protected_execd.{key} must be an existing absolute file")
-        normalized[key] = str(path)
-    return normalized
-
-
-def create_protected_execd_transport(config: Mapping[str, str]) -> httpx.AsyncHTTPTransport:
-    """Create a verified mTLS transport; never inherit an environment proxy."""
-    try:
-        context = ssl.create_default_context(cafile=config["ca_file"])
-        context.load_cert_chain(config["client_cert_file"], config["client_key_file"])
-        return httpx.AsyncHTTPTransport(verify=context, trust_env=False)
-    except Exception:
-        # Do not expose private-key parser details or content through errors.
-        raise ValueError("Unable to initialize protected execd mTLS credentials") from None
-
-
-def protected_execd_url(config: Mapping[str, str], sandbox_id: str, port: int) -> str:
-    if not isinstance(sandbox_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,255}", sandbox_id):
-        raise ValueError("Invalid Sandbox ID for protected execd")
-    if not 1 <= port <= 65535:
-        raise ValueError("Invalid protected execd port")
-    return f"{config['base_url']}/v1/sandboxes/{sandbox_id}/proxy/{port}"
-
-
 def _plan_directory(sandbox: Any, attempt_id: str) -> PurePosixPath:
-    if not getattr(sandbox, "protected_execd", False) or getattr(sandbox, "_closed", False):
-        raise RuntimeError("Private plans require an open, authenticated execd connection")
+    if getattr(sandbox, "_closed", False):
+        raise RuntimeError("Download plans require an open execd connection")
     if not isinstance(attempt_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", attempt_id):
         raise ValueError("Invalid download-plan attempt ID")
     return PLAN_ROOT / attempt_id
