@@ -73,7 +73,6 @@ class TrajectoryReader:
         final_response = None
         steps: list[dict[str, Any]] = []
         for step in all_steps:
-            meta_json = metadata_from_row(step)
             if is_session_sealing_event(step):
                 sealed = True
             if not is_trajectory_step(step):
@@ -82,8 +81,10 @@ class TrajectoryReader:
             response = step.get("response") or _last_assistant_content(step.get("messages"))
             if response:
                 final_response = response
-            for key in token_usage:
-                token_usage[key] += int(meta_json.get(key) or 0)
+            usage = step.get("tokens_info") if self.storage_type == "cloud" else metadata_from_row(step)
+            if isinstance(usage, dict):
+                for key in token_usage:
+                    token_usage[key] += int(usage.get(key) or 0)
         return Trajectory(
             session_id=session_id,
             steps=steps,
