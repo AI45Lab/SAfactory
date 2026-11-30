@@ -16,6 +16,12 @@ class EvalStatus(str, Enum):
     TRUNCATED = "truncated"
 
 
+# Committed (0-10 scale) for a session that was truncated by the inner runner
+# and whose verifier left no valid reward. Real scores are never negative, so
+# consumers can tell "truncated, not graded" from a graded 0.
+TRUNCATED_NO_REWARD_SCORE = -1.0
+
+
 @dataclass
 class EvalSpec:
     eval_id: str

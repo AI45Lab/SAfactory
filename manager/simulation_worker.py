@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import math
 import time
 from collections import deque
 from dataclasses import dataclass, replace
@@ -13,7 +14,12 @@ from core.data_manager.contracts import SessionContext
 from core.data_manager.manager import DataManager
 from core.perf_trace import PerfTrace
 from core.runtime_metadata import strip_internal_env_params
-from evaluator.eval_types import EvalRequest, EvalResult, EvalStatus
+from evaluator.eval_types import (
+    TRUNCATED_NO_REWARD_SCORE,
+    EvalRequest,
+    EvalResult,
+    EvalStatus,
+)
 from evaluator.gateway_client import GatewayClient
 from evaluator.reward_committer import RewardCommitter
 from evaluator.rule_evaluator import discover_rule_eval_spec
@@ -31,6 +37,20 @@ from .types import (
 )
 
 log = logging.getLogger("manager.simulation_worker")
+
+# Timeouts enforced by the episode runners around the whole runner process,
+# as opposed to the limits a runner applies to its own agent.
+OUTER_TIMEOUT_LAYERS = frozenset({"docker_exec", "sandbox_command", "rjob_wait_terminal"})
+
+
+def _finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,13 +300,7 @@ class SimulationWorkerGroup:
                 with trace.span("agent_rollout"):
                     result = await self._run_one_episode(lease, session, request, worker_id)
                 metrics = result.metrics if isinstance(result.metrics, dict) else {}
-                if result.truncated or str(metrics.get("timeout_layer") or "") in {
-                    "docker_exec",
-                    "sandbox_command",
-                    "rjob_wait_terminal",
-                }:
-                    result.status = "truncated"
-                    result.truncated = True
+                self._normalize_timeout_status(result)
                 trace.update_context(
                     rollout_status=result.status,
                     rollout_steps=result.step_count,
@@ -312,27 +326,19 @@ class SimulationWorkerGroup:
 
                 if not gateway_finalized:
                     result.status = "failed"
+                    result.truncated = False
                     result.error_text = result.error_text or "gateway session finalization failed"
                     release_reusable = False
                 elif completion_mode == "abort":
                     release_reusable = False
-                elif result.truncated:
-                    if self.reward_committer is None:
-                        raise RuntimeError("reward committer is required for truncated sessions")
-                    with trace.span("reward_commit_truncated"):
-                        await self.reward_committer.commit(
-                            session_id=result.session_id,
-                            eval_result=EvalResult(
-                                session_id=result.session_id,
-                                status=EvalStatus.TRUNCATED.value,
-                                normalized_score_10=0.0,
-                                reason=result.error_text or "agent rollout timed out",
-                                artifacts={"metrics": dict(result.metrics or {})},
-                            ),
-                        )
-                    result.total_reward = 0.0
-                    with trace.span("mark_environment_finished"):
-                        await self.data_manager.mark_environment_finished(lease.agent_id)
+                elif result.truncated and not evaluation_requested:
+                    # Nothing graded this session, so there is no score to keep.
+                    await self._commit_truncated_without_reward(
+                        result,
+                        lease,
+                        trace,
+                        artifacts={"metrics": dict(result.metrics or {})},
+                    )
                     release_reusable = False
                 elif evaluation_requested:
                     if self.evaluation_service is None or self.reward_committer is None:
@@ -370,6 +376,11 @@ class SimulationWorkerGroup:
                             eval_score=eval_result.normalized_score_10,
                         )
                         if eval_result.status == "succeeded":
+                            if result.truncated:
+                                # Score the verifier result but keep is_truncated=True.
+                                eval_result = replace(
+                                    eval_result, status=EvalStatus.TRUNCATED.value
+                                )
                             with trace.span("reward_commit"):
                                 await self.reward_committer.commit(
                                     session_id=result.session_id,
@@ -378,10 +389,31 @@ class SimulationWorkerGroup:
                             result.total_reward = eval_result.normalized_score_10
                             with trace.span("mark_environment_finished"):
                                 await self.data_manager.mark_environment_finished(lease.agent_id)
+                        elif result.truncated:
+                            # The session ran to the inner limit but produced
+                            # no score: keep the trajectory as truncated.
+                            await self._commit_truncated_without_reward(
+                                result,
+                                lease,
+                                trace,
+                                artifacts=dict(eval_result.artifacts or {}),
+                                eval_reason=eval_result.error_text or eval_result.reason,
+                            )
                         else:
                             result.status = "failed"
                             result.error_text = eval_result.error_text or eval_result.reason
                         release_reusable = result.status == "succeeded" and eval_result.status == "succeeded"
+                    elif result.truncated:
+                        await self._commit_truncated_without_reward(
+                            result,
+                            lease,
+                            trace,
+                            artifacts={"metrics": dict(result.metrics or {})},
+                            eval_reason=(
+                                f"rule evaluator not found for environment {lease.agent_name!r}"
+                            ),
+                        )
+                        release_reusable = False
                     else:
                         result.status = "failed"
                         result.error_text = (
@@ -420,8 +452,12 @@ class SimulationWorkerGroup:
                         metrics={},
                     )
                 else:
+                    # A failed session is never truncated; keep the rollout's
+                    # own reason (for example the timeout) next to this error.
+                    previous = str(result.error_text or "").strip()
                     result.status = "failed"
-                    result.error_text = str(exc)
+                    result.truncated = False
+                    result.error_text = f"{previous}; {exc}" if previous else str(exc)
                 release_reusable = False
                 with trace.span("store_failed_result"):
                     self._results[agent_key] = _StoredResult(result.status, result.total_reward)
@@ -596,15 +632,63 @@ class SimulationWorkerGroup:
             )
 
     @staticmethod
+    def _normalize_timeout_status(result: SimulationStartResult) -> None:
+        """Make ``status`` and ``truncated`` agree after a rollout.
+
+        An outer timeout (``timeout_layer`` set by the docker/sandbox/rjob
+        episode runner) stopped the whole runner, so without a numeric reward
+        nothing about the session is known and it is a failure. Every other
+        truncation comes from the runner itself and stays truncated, with or
+        without a reward.
+        """
+        metrics = result.metrics if isinstance(result.metrics, dict) else {}
+        outer_timeout = str(metrics.get("timeout_layer") or "") in OUTER_TIMEOUT_LAYERS
+        truncated = (
+            bool(result.truncated)
+            or str(result.status or "").strip().lower() == "truncated"
+        )
+        if outer_timeout and _finite_float(result.total_reward) is None:
+            result.status = "failed"
+            result.truncated = False
+            result.error_text = result.error_text or "outer timeout without a reward"
+        elif outer_timeout or truncated:
+            result.status = "truncated"
+            result.truncated = True
+
+    async def _commit_truncated_without_reward(
+        self,
+        result: SimulationStartResult,
+        lease: SimulationAgentLease,
+        trace: PerfTrace,
+        *,
+        artifacts: dict[str, Any],
+        eval_reason: str | None = None,
+    ) -> None:
+        """Commit a truncated session that has no score as TRUNCATED_NO_REWARD_SCORE."""
+        if self.reward_committer is None:
+            raise RuntimeError("reward committer is required for truncated sessions")
+        reason = result.error_text or "agent rollout was truncated"
+        if eval_reason:
+            reason = f"{reason}; {eval_reason}"
+        with trace.span("reward_commit_truncated"):
+            await self.reward_committer.commit(
+                session_id=result.session_id,
+                eval_result=EvalResult(
+                    session_id=result.session_id,
+                    status=EvalStatus.TRUNCATED.value,
+                    normalized_score_10=TRUNCATED_NO_REWARD_SCORE,
+                    reason=reason,
+                    artifacts=artifacts,
+                ),
+            )
+        result.total_reward = TRUNCATED_NO_REWARD_SCORE
+        with trace.span("mark_environment_finished"):
+            await self.data_manager.mark_environment_finished(lease.agent_id)
+
+    @staticmethod
     def _gateway_completion_mode(result: SimulationStartResult) -> str:
         metrics = result.metrics if isinstance(result.metrics, dict) else {}
         if result.truncated or result.status == "truncated":
-            return "seal"
-        if str(metrics.get("timeout_layer") or "") in {
-            "docker_exec",
-            "sandbox_command",
-            "rjob_wait_terminal",
-        }:
             return "seal"
         if str(metrics.get("rjob_status") or "") in {"Failed", "Stopped", "Killed"}:
             return "abort"
