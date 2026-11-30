@@ -136,7 +136,7 @@ class SimulationStartRequest:
     storage_type: str
     env_params: Dict[str, Any] = field(default_factory=dict)
     storage_config: Dict[str, Any] = field(default_factory=dict)
-    agent_start_timeout_s: float = 600.0
+    agent_start_timeout_s: float = 43200.0
     record_mode: str = "agent_runtime"
     metadata: Dict[str, Any] = field(default_factory=dict)
 

@@ -117,7 +117,15 @@ def parse_simulation_args(argv: Sequence[str] | None = None) -> argparse.Namespa
         help="Remove stale Safactory Docker containers from the same job_id before startup.",
     )
     parser.add_argument("--gateway-base-url", type=str, default="http://127.0.0.1:8080/v1/sessions")
-    parser.add_argument("--agent-start-timeout-s", type=float, default=600.0)
+    parser.add_argument(
+        "--agent-start-timeout-s",
+        type=float,
+        default=43200.0,
+        help=(
+            "Backstop limit for one episode. Environments enforce their own, "
+            "tighter limits; this one only stops a runner that no longer returns."
+        ),
+    )
     parser.add_argument(
         "--agent-start-timeout-grace-s",
         type=float,

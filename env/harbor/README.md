@@ -78,7 +78,7 @@ flatten 都由脚本处理）。runner 只把它们接到本 episode 的 dockerd
 | `runtime_env` | 透传给 Harbor 进程的公开环境变量；禁止覆盖模型凭据、`PATH`/`HOME`/`BASH_ENV`/`ENV`，以及 `DOCKER_`/`SAFACTORY_`/`LD_`/`PYTHON` 前缀；`HARBOR_*` 允许 |
 | `harbor_template` | Harbor job 模板的绝对路径；缺省时按 `SAFACTORY_HARBOR_TEMPLATE` → `runner.py` 同级 `templates/harbor_template.yaml` → `/opt/safactory-harbor/templates/harbor_template.yaml` 查找 |
 | `reward_key` | verifier reward 字段名，默认 `reward` |
-| `timeout_s` | Harbor 超时，默认 900，必须为正 |
+| `timeout_s` | runner 等待 `harbor run` 的时限，默认 36000，必须为正。保底用，agent 的时限由 Harbor job 模板的 `override_timeout_sec` 控制 |
 
 Agent 相关参数（`agent`、`agent_import_path`、`model`、`reasoning_effort`、
 `capture_http`、`agent_runtime`、`codex_config_dir`、`agent_env`、

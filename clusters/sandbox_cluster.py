@@ -208,7 +208,7 @@ class SandboxClusterBackend(ClusterBackend):
         run_command = str(cfg.get("run_command") or "").strip()
         if not run_command:
             raise ValueError(f"Sandbox run_command is required for agent {env_name!r}")
-        command_timeout_s = float(cfg.get("command_timeout_s", 720.0) or 720.0)
+        command_timeout_s = float(cfg.get("command_timeout_s", 43200.0) or 43200.0)
 
         log.info("Creating Sandbox: agent=%s id=%s", env_name, env_id)
         sandbox_id, sandbox = await self._create_sandbox(
