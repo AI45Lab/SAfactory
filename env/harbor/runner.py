@@ -973,29 +973,51 @@ def parse_claude_code_exit(path: Path) -> AgentExit:
     )
 
 
+# Codex writes both retryable and fatal errors as a top-level ``error`` record.
+# A retryable one comes from core ``notify_stream_error`` (EventMsg::StreamError,
+# app-server ErrorNotification ``will_retry=true``) and its message is always
+# "Reconnecting... <n>/<max>", followed by " (<cause>)" when a cause is known.
+# ``codex exec --json`` drops ``will_retry``, so this prefix is the only signal.
+# When retries run out, Codex sends a second ``error`` with the bare cause text
+# and then ``turn.failed`` (codex-rs 0.147.0: core/src/responses_retry.rs,
+# core/src/compact.rs, app-server/src/bespoke_event_handling.rs).
+CODEX_RETRY_MESSAGE = re.compile(r"Reconnecting\.\.\. \d+/\d+(?: \(|$)")
+
+
 def parse_codex_exit(path: Path) -> AgentExit:
     """Classify how Codex ended from the tail of its JSON event stream."""
     records = _json_records(_read_tail_lines(path))
     reason = "unknown"
     text: str | None = None
+    retrying = False
     for record in records:
         kind = record.get("type")
-        if kind == "turn.completed":
+        if kind == "error":
+            message = str(record.get("message") or "")
+            if CODEX_RETRY_MESSAGE.match(message):
+                # Codex is about to retry the request; this ends nothing.
+                retrying = True
+                continue
+            if reason != "completed":
+                # A fatal error record normally precedes turn.failed, but it is
+                # the only signal when the process ended before the turn closed.
+                reason = "api_error"
+                text = message or None
+        elif kind == "turn.completed":
             reason, text = "completed", None
         elif kind == "turn.failed":
             reason = "api_error"
             text = str(_dict(record.get("error")).get("message") or "") or None
-        elif kind == "error" and reason != "completed":
-            # A bare error record is not terminal by itself, but it is the only
-            # signal when the turn never closed (e.g. the process was killed).
-            reason = "api_error"
-            text = str(record.get("message") or "") or None
+        # Any record after a retry notice, including item events, means the
+        # retried request is streaming again.
+        retrying = False
     return AgentExit(
         parser="codex",
         source=str(path),
         reason=reason,
         api_error_kind=_api_error_kind(text) if reason == "api_error" else None,
         api_error_text=_clip(text) if reason == "api_error" else None,
+        retrying_at_end=retrying,
     )
 
 
