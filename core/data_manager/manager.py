@@ -369,6 +369,8 @@ class DataManager:
             "step_reward", "reward", "meta_json", "is_terminal",
             "is_truncated", "is_session_completed",
         }
+        if self.storage_type == "cloud":
+            reward_fields.add("eval")
         normalized: List[Dict[str, Any]] = []
         seen_keys: set[tuple[str, str]] = set()
         field_shape: set[str] | None = None

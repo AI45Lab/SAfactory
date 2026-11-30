@@ -116,13 +116,23 @@ class RewardCommitter:
             len(rows),
             target is not None,
         )
+        evaluation = self._build_eval_payload(session_id=session_id, eval_result=eval_result)
+        is_cloud = self.storage_type == "cloud"
+        reward_updates: dict[str, Any] = {
+            "step_reward": eval_result.normalized_score_10,
+            "reward": eval_result.normalized_score_10,
+            "is_terminal": True,
+            "is_truncated": truncated,
+            "is_session_completed": True,
+        }
+        if is_cloud:
+            reward_updates["eval"] = evaluation
+
         if target is None:
-            metadata = self._build_reward_metadata(
-                session_id=session_id,
-                eval_result=eval_result,
-            )
-            summary_metadata = _as_eval_summary_metadata(metadata)
-            summary = _existing_eval_summary_row(rows, session_id)
+            summary_metadata: dict[str, Any] = {"event_type": "evaluation_summary"}
+            if not is_cloud:
+                summary_metadata["eval"] = evaluation
+            summary = _existing_eval_summary_row(rows, session_id, is_cloud=is_cloud)
             if summary is None:
                 reference = rows[-1] if rows else {}
                 record_ids = await self.data_manager.upsert_session_step_rows([{
@@ -140,30 +150,18 @@ class RewardCommitter:
                     "messages": [],
                     "request": None,
                     "response": "",
-                    "step_reward": eval_result.normalized_score_10,
-                    "reward": eval_result.normalized_score_10,
-                    "meta_json": _load_meta_json(summary_metadata),
-                    "is_terminal": True,
-                    "is_truncated": truncated,
-                    "is_session_completed": True,
+                    "meta_json": summary_metadata,
                     "is_trainable": False,
+                    **reward_updates,
                 }])
                 recorded = len(record_ids)
             else:
+                if not is_cloud:
+                    reward_updates["meta_json"] = _merge_meta_json(
+                        summary.get("meta_json"), summary_metadata,
+                    )
                 recorded = await _patch_persisted_row(
-                    self.data_manager,
-                    summary,
-                    {
-                        "step_reward": eval_result.normalized_score_10,
-                        "reward": eval_result.normalized_score_10,
-                        "meta_json": _merge_meta_json(
-                            summary.get("meta_json"),
-                            summary_metadata,
-                        ),
-                        "is_terminal": True,
-                        "is_truncated": truncated,
-                        "is_session_completed": True,
-                    },
+                    self.data_manager, summary, reward_updates,
                 )
             if recorded <= 0:
                 raise RuntimeError(
@@ -177,23 +175,9 @@ class RewardCommitter:
             )
             return
 
-        metadata = self._build_reward_metadata(
-            session_id=session_id,
-            eval_result=eval_result,
-        )
-        meta_json = _merge_meta_json(target.get("meta_json"), metadata)
-        updated = await _patch_persisted_row(
-            self.data_manager,
-            target,
-            {
-                "step_reward": eval_result.normalized_score_10,
-                "reward": eval_result.normalized_score_10,
-                "meta_json": meta_json,
-                "is_terminal": True,
-                "is_truncated": truncated,
-                "is_session_completed": True,
-            },
-        )
+        if not is_cloud:
+            reward_updates["meta_json"] = _merge_meta_json(target.get("meta_json"), {"eval": evaluation})
+        updated = await _patch_persisted_row(self.data_manager, target, reward_updates)
         if updated <= 0:
             raise RuntimeError(
                 f"Cannot commit evaluation reward: session row was not updated for {session_id}"
@@ -311,7 +295,7 @@ class RewardCommitter:
             )
         return rows, target
 
-    def _build_reward_metadata(self, *, session_id: str, eval_result: EvalResult) -> str:
+    def _build_eval_payload(self, *, session_id: str, eval_result: EvalResult) -> dict[str, Any]:
         artifacts = eval_result.artifacts if isinstance(eval_result.artifacts, dict) else {}
         # The rule evaluator exposes [GRADE] per-check results at
         # artifacts.grade; the truncated path in simulation_worker passes only
@@ -321,32 +305,33 @@ class RewardCommitter:
             metrics = artifacts.get("metrics")
             if isinstance(metrics, dict):
                 grade = metrics.get("grade")
-        payload = {
-            "eval": {
-                "session_id": session_id,
-                "status": eval_result.status,
-                "normalized_score_10": eval_result.normalized_score_10,
-                "reason": eval_result.reason,
-                "result": to_jsonable(eval_result),
-            }
+        payload: dict[str, Any] = {
+            "session_id": session_id,
+            "status": to_jsonable(eval_result.status),
+            "normalized_score_10": eval_result.normalized_score_10,
+            "reason": eval_result.reason,
+            "result": to_jsonable(eval_result),
         }
         if grade is not None:
-            payload["eval"]["grade"] = to_jsonable(grade)
-        return json.dumps(payload, ensure_ascii=False)
+            payload["grade"] = to_jsonable(grade)
+        return payload
 
 
-def _merge_meta_json(existing: Any, new_metadata: str) -> str:
+def _merge_meta_json(existing: Any, new_metadata: dict[str, Any]) -> str:
     existing_obj = _load_meta_json(existing)
-    new_obj = _load_meta_json(new_metadata)
-    existing_obj.update(new_obj)
+    existing_obj.update(new_metadata)
     return json.dumps(existing_obj, ensure_ascii=False)
 
 
-def _existing_eval_summary_row(rows: list[dict[str, Any]], session_id: str) -> dict[str, Any] | None:
+def _existing_eval_summary_row(
+    rows: list[dict[str, Any]], session_id: str, *, is_cloud: bool,
+) -> dict[str, Any] | None:
     for row in reversed(rows):
         meta_json = metadata_from_row(row)
         if meta_json.get("event_type") != "evaluation_summary":
             continue
+        if is_cloud:
+            return row
         eval_metadata = meta_json.get("eval")
         if isinstance(eval_metadata, dict) and eval_metadata.get("session_id") == session_id:
             return row
@@ -357,12 +342,6 @@ def _next_step_id(rows: list[dict[str, Any]]) -> int:
     if not rows:
         return 0
     return max(int(row["step_id"] or 0) for row in rows) + 1
-
-
-def _as_eval_summary_metadata(metadata: str) -> str:
-    obj = _load_meta_json(metadata)
-    obj["event_type"] = "evaluation_summary"
-    return json.dumps(obj, ensure_ascii=False)
 
 
 def _load_meta_json(value: Any) -> dict[str, Any]:

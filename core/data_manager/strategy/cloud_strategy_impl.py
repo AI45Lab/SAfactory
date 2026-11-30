@@ -184,6 +184,18 @@ def _install_mock_wt_sdk_fallbacks() -> None:
 
 
 CLOUD_DATASET_TYPE = "RL"
+GATEWAY_METRIC_FIELDS = (
+    "retry_count",
+    "request_bytes",
+    "response_bytes",
+    "ttft_ms",
+    "output_chunk_count",
+    "output_bytes",
+    "upstream_latency_ms",
+    "gateway_overhead_ms",
+    "total_latency_ms",
+)
+TOKEN_INFO_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
 
 
 def _json_value(value: Any, default: Any) -> Any:
@@ -215,6 +227,19 @@ def _meta_json_object(meta_json: Any) -> Dict[str, Any]:
         legacy_state.update(meta)
         return legacy_state
     return meta
+
+
+def _landing_json(value: Any) -> Optional[str]:
+    return None if value is None else json.dumps(value, ensure_ascii=False, default=str)
+
+
+def _pop_metrics(metadata: Dict[str, Any], fields: tuple[str, ...]) -> Dict[str, Any]:
+    metrics = {}
+    for field in fields:
+        value = metadata.pop(field, None)
+        if value is not None:
+            metrics[field] = value
+    return metrics
 
 
 def _response_text(value: Any) -> str:
@@ -808,10 +833,13 @@ class CloudStrategy(StorageStrategy):
         }))
         meta_json = _meta_json_object(row.get("meta_json"))
         meta_json.setdefault("source", "AIEvoBox")
-        if row.get("group_id") not in (None, ""):
-            meta_json["group_id"] = row["group_id"]
         if row.get("request") is not None:
             meta_json.setdefault("request", row["request"])
+        dataset = meta_json.pop("dataset", None)
+        gateway_metrics = _pop_metrics(meta_json, GATEWAY_METRIC_FIELDS)
+        tokens_info = _pop_metrics(meta_json, TOKEN_INFO_FIELDS)
+        for field in ("eval", "gateway_metrics", "tokens_info", "group_id", "job_name", "weight_version"):
+            meta_json.pop(field, None)
         record = LandingRecord(
             dataset_type=str(row.get("dataset_type") or CLOUD_DATASET_TYPE),
             dt=str(row.get("dt") or date.today().isoformat()),
@@ -820,6 +848,9 @@ class CloudStrategy(StorageStrategy):
             step_id=int(row.get("step_id") or 0),
             env_id=str(row.get("env_id") or row.get("session_id") or ""),
             job_id=job_id,
+            job_name=job_id,
+            group_id=row.get("group_id") or None,
+            weight_version=0,
             created_at=int(row.get("created_at") or time.time()),
             step_reward=float(row.get("step_reward") or 0.0),
             reward=row.get("reward"),
@@ -843,9 +874,11 @@ class CloudStrategy(StorageStrategy):
             is_truncated=bool(row.get("is_truncated", False)),
             is_session_completed=bool(row.get("is_session_completed", False)),
             is_trainable=bool(row.get("is_trainable", False)),
-            dataset=(json.dumps(meta_json["dataset"], ensure_ascii=False, default=str)
-                     if meta_json.get("dataset") is not None else None),
-            meta_json=json.dumps(meta_json, ensure_ascii=False, default=str),
+            eval=_landing_json(row.get("eval")),
+            dataset=_landing_json(row.get("dataset", dataset)),
+            gateway_metrics=_landing_json(row.get("gateway_metrics", gateway_metrics) or None),
+            tokens_info=_landing_json(row.get("tokens_info", tokens_info) or None),
+            meta_json=_landing_json(meta_json),
             tags=row.get("tags"),
             blob_manifest=row.get("blob_manifest") or [],
         )
@@ -944,6 +977,8 @@ class CloudStrategy(StorageStrategy):
             ):
                 if field in row:
                     values[field] = row[field]
+            if "eval" in row:
+                values["eval"] = _landing_json(row["eval"])
             if "meta_json" in row:
                 meta_json = _meta_json_object(row["meta_json"])
                 values["meta_json"] = json.dumps(meta_json, ensure_ascii=False, default=str)
@@ -1001,12 +1036,11 @@ class CloudStrategy(StorageStrategy):
             "chosen_trace", "rejected_trace", "ground_truth_answer",
             "reference_answer", "search_text", "step_reward", "reward", "meta_json",
             "tags", "blob_manifest", "is_terminal", "is_truncated",
-            "is_session_completed", "is_trainable", "created_at",
+            "is_session_completed", "is_trainable", "created_at", "group_id", "tokens_info",
         ]
         column_map = {
             "record_id": "id",
             "llm_model": "agent_model",
-            "group_id": "meta_json",
             "request": "meta_json",
         }
         columns = list(dict.fromkeys(
@@ -1039,7 +1073,6 @@ class CloudStrategy(StorageStrategy):
             if "meta_json" in columns:
                 meta_json = _meta_json_object(cloud_row.get("meta_json"))
                 row["meta_json"] = meta_json
-                row["group_id"] = meta_json.get("group_id")
                 row["request"] = meta_json.get("request")
             rows.append(row)
             if row.get("record_id") and row.get("job_id"):
@@ -1170,6 +1203,7 @@ class CloudStrategy(StorageStrategy):
             "step_id": "step_id",
             "env_id": "env_id",
             "env_name": "env_name",
+            "group_id": "group_id",
             "llm_model": "agent_model",
             "step_reward": "step_reward",
             "reward": "reward",
@@ -1180,12 +1214,9 @@ class CloudStrategy(StorageStrategy):
             "is_session_completed": "is_session_completed",
             "is_trainable": "is_trainable",
         }
-        meta_fields = {"group_id", "request"}
         blocked_fields = {"id", "created_at", "job_id", "sub_job_id", "source_updated_at", "serving_updated_at"}
 
         normalized: Dict[str, Any] = {}
-        meta_updates: Dict[str, Any] = {}
-
         for field, value in updates.items():
             if field in blocked_fields:
                 raise ValueError(f"SessionStep field cannot be updated in cloud mode: {field}")
@@ -1193,8 +1224,8 @@ class CloudStrategy(StorageStrategy):
                 normalized["messages"] = self._messages_to_landing_value(value)
             elif field == "response":
                 normalized["response"] = self._response_to_landing_value(value)
-            elif field in meta_fields:
-                meta_updates[field] = value
+            elif field == "request":
+                continue
             elif field == "meta_json":
                 normalized["meta_json"] = json.dumps(
                     _meta_json_object(value),
@@ -1205,7 +1236,7 @@ class CloudStrategy(StorageStrategy):
             else:
                 raise ValueError(f"Unknown SessionStep field for cloud update: {field}")
 
-        if meta_updates:
+        if "request" in updates:
             if "meta_json" in normalized:
                 meta_json = _meta_json_object(normalized["meta_json"])
             else:
@@ -1213,7 +1244,7 @@ class CloudStrategy(StorageStrategy):
                     filter_query,
                     job_id=job_id,
                 )
-            meta_json.update(meta_updates)
+            meta_json["request"] = updates["request"]
             normalized["meta_json"] = json.dumps(meta_json, ensure_ascii=False)
 
         return normalized
@@ -1396,7 +1427,7 @@ class CloudStrategy(StorageStrategy):
                     "total_reward": row["reward"],
                     "session_id": row["session_id"],
                     "session_end_time": row["created_at"] if row["created_at"] else None,
-                    "group_id": meta.get("group_id"),
+                    "group_id": row.get("group_id"),
                     "truncated": row["is_truncated"],
                     "is_session_completed": row["is_session_completed"], 
                 }

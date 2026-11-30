@@ -140,6 +140,7 @@ class GatewayStorage:
                 for binding, record in batch:
                     stored_messages: Any = _trajectory_messages(record)
                     stored_response: Any = record.response
+                    metadata = self._metadata(record)
                     provider_meta: dict[str, Any] | None = None
                     if self.cfg.storage_type == "cloud":
                         request_payload = _json_loads(record.request)
@@ -167,12 +168,14 @@ class GatewayStorage:
                         elif record.endpoint == "responses":
                             stored_messages = _responses_request_input(request_payload)
                             stored_response = _responses_output(record.response)
+                    else:
+                        metadata["weight_version"] = _response_weight_version(record.response)
                     steps.append(build_gateway_step_row(
                         binding=binding,
                         record=record,
                         messages=stored_messages,
                         response=stored_response,
-                        metadata=self._metadata(record),
+                        metadata=metadata,
                         dataset=binding.dataset,
                         provider_meta=provider_meta,
                     ))
@@ -241,7 +244,6 @@ class GatewayStorage:
             "is_session_completed": record.is_session_completed,
             "truncate_reason": record.truncate_reason if record.is_truncated else None,
             "synthetic_stop": record.synthetic_stop,
-            "weight_version": _response_weight_version(record.response),
             "created_at": record.created_at.isoformat(),
             "completed_at": record.completed_at.isoformat(),
         }
