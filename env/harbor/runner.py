@@ -85,19 +85,21 @@ INSPECT_TIMEOUT_S = 20
 # transcript reaches tens of MB (the design measured a 4.1 KB p99 for one row).
 TAIL_BYTES = 64 * 1024
 TAIL_LINES = 20
+# When the last record alone overflows the tail window, only its first bytes
+# are read; the line start is searched for within the last 64 MiB.
+LAST_LINE_HEAD_BYTES = 8 * 1024
+LAST_LINE_SCAN_BYTES = 64 * 1024 * 1024
 # A reward file written at (or before) verifier.started_at was produced by the
 # agent, not by this verifier run; 2 s absorbs sub-second bind-mount clock skew.
 REWARD_MTIME_TOLERANCE_S = 2.0
 AGENT_LOG_NAMES = {
     "claude-code": "claude-code.txt",
     "codex": "codex.txt",
-    # OpenCode has no exit parser; its log is still the proof that the agent
-    # phase began when a runner timeout leaves no result.json (R2 vs R3).
     "opencode": "opencode.txt",
 }
-# Trial exception types that belong to the verifier phase. When the agent
-# already raised, Harbor keeps only the first exception, so a missing verifier
-# exception must not be read as "the agent ended badly".
+# Trial exception types that belong to the verifier phase. This list is only a
+# fallback: ``_exception_phase`` decides by comparing the exception time with
+# the verifier start time and consults the list when a timestamp is missing.
 VERIFIER_EXCEPTION_TYPES = frozenset(
     {
         "VerifierTimeoutError",
@@ -844,6 +846,61 @@ def _read_tail_lines(
     return lines[-tail_lines:]
 
 
+def _oversized_last_line_head(
+    path: Path,
+    *,
+    tail_bytes: int = TAIL_BYTES,
+    head_bytes: int = LAST_LINE_HEAD_BYTES,
+    scan_bytes: int = LAST_LINE_SCAN_BYTES,
+) -> str | None:
+    """Return the start of the last line when that line overflows the tail window.
+
+    ``_read_tail_lines`` yields nothing when the final record alone is longer
+    than the window (an error record that echoes a base64 request body, for
+    example). The record type sits at the start of the line, so the line start
+    is located by scanning backwards in bounded chunks and only its head is
+    read. Returns ``None`` when the last line fits the window or its start is
+    not found within ``scan_bytes``.
+    """
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as handle:
+            end = size
+            # Ignore trailing newlines so the last line is the last record.
+            while end > 0:
+                handle.seek(max(0, end - 4096))
+                chunk = handle.read(end - max(0, end - 4096))
+                stripped = chunk.rstrip(b"\r\n")
+                end -= len(chunk) - len(stripped)
+                if stripped:
+                    break
+            if end <= tail_bytes:
+                return None
+            handle.seek(end - tail_bytes)
+            if b"\n" in handle.read(tail_bytes):
+                return None
+            position = end - tail_bytes
+            limit = max(0, end - scan_bytes)
+            line_start: int | None = None
+            while position > limit:
+                step = min(1024 * 1024, position - limit)
+                handle.seek(position - step)
+                chunk = handle.read(step)
+                index = chunk.rfind(b"\n")
+                if index >= 0:
+                    line_start = position - step + index + 1
+                    break
+                position -= step
+            if line_start is None:
+                if limit > 0:
+                    return None
+                line_start = 0
+            handle.seek(line_start)
+            return handle.read(head_bytes).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+
+
 def _json_records(lines: list[str]) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     for line in lines:
@@ -1021,9 +1078,77 @@ def parse_codex_exit(path: Path) -> AgentExit:
     )
 
 
+# Field matches on the head of an oversized OpenCode ``error`` line, which
+# cannot be parsed as JSON because only its first bytes are read.
+OPENCODE_ERROR_HEAD = re.compile(r'\s*\{\s*"type"\s*:\s*"error"')
+OPENCODE_ERROR_MESSAGE = re.compile(r'"message"\s*:\s*("(?:[^"\\]|\\.)*")')
+OPENCODE_ERROR_STATUS = re.compile(r'"statusCode"\s*:\s*(\d{3})\b')
+
+
+def parse_opencode_exit(path: Path) -> AgentExit:
+    """Classify how OpenCode ended from the tail of ``opencode run --format=json``.
+
+    Every model round is a ``step_start`` ... ``step_finish`` pair and a task
+    runs many rounds, so the records are replayed in order and the last one
+    that carries a verdict wins. ``part.reason`` is ``stop`` on the final round
+    and ``tool-calls`` on every round that goes on to another one; only
+    ``stop`` is mapped, any other value is reported as ``other:<value>``.
+    A failed request is an ``error`` record after the last ``step_finish``.
+
+    An ``error`` record can echo the request body and exceed the tail window
+    on its own; it is then recognised from the head of the last line.
+    """
+    records = _json_records(_read_tail_lines(path))
+    reason = "unknown"
+    text: str | None = None
+    status: int | None = None
+    if not records:
+        head = _oversized_last_line_head(path) or ""
+        if OPENCODE_ERROR_HEAD.match(head):
+            reason = "api_error"
+            message = OPENCODE_ERROR_MESSAGE.search(head)
+            if message is not None:
+                with contextlib.suppress(ValueError):
+                    text = str(json.loads(message.group(1))) or None
+            code = OPENCODE_ERROR_STATUS.search(head)
+            status = int(code.group(1)) if code is not None else None
+    for record in records:
+        kind = record.get("type")
+        if kind == "step_start":
+            # A new round is open; an earlier verdict no longer describes the end.
+            reason, text, status = "unknown", None, None
+        elif kind == "step_finish":
+            value = _dict(record.get("part")).get("reason")
+            if value == "stop":
+                reason = "completed"
+            else:
+                reason = f"other:{value if isinstance(value, str) and value else 'unknown'}"
+            text, status = None, None
+        elif kind == "error" and reason != "completed":
+            error = _dict(record.get("error"))
+            data = _dict(error.get("data"))
+            reason = "api_error"
+            text = str(data.get("message") or error.get("name") or "") or None
+            raw_status = data.get("statusCode")
+            status = (
+                raw_status
+                if isinstance(raw_status, int) and not isinstance(raw_status, bool)
+                else None
+            )
+    return AgentExit(
+        parser="opencode",
+        source=str(path),
+        reason=reason,
+        api_error_kind=_api_error_kind(text) if reason == "api_error" else None,
+        api_error_text=_clip(text) if reason == "api_error" else None,
+        api_error_status=status if reason == "api_error" else None,
+    )
+
+
 AGENT_EXIT_PARSERS = {
     "claude-code": parse_claude_code_exit,
     "codex": parse_codex_exit,
+    "opencode": parse_opencode_exit,
 }
 
 
@@ -1238,7 +1363,7 @@ def parse_harbor_result(
 ) -> dict[str, Any]:
     """Derive status, reward and evidence from Harbor's own artifacts.
 
-    The decision table follows docs/HARBOR_STATUS_REWARD_DESIGN.md §4.5
+    The decision table follows env/harbor/docs/HARBOR_STATUS_REWARD_DESIGN.md §4.5
     (R1-R12), evaluated top to bottom with the first match winning. Return
     codes are never a status input: ``harbor run`` exits 0 for failed trials
     and the verifier's exit code is discarded by Harbor.
@@ -1276,6 +1401,7 @@ def parse_harbor_result(
     else:
         exception = {}
     exception_type = str(exception.get("exception_type") or "")
+    exception_phase = _exception_phase(trial) if trial is not None else None
     agent_started = bool(_dict(trial.get("agent_execution")).get("started_at")) if trial else False
     if not agent_started and trial_dir is not None:
         # Without a trial result, a non-empty agent log is the only proof that
@@ -1331,16 +1457,16 @@ def parse_harbor_result(
         status, termination, stage = "failed", "agent_setup_failed", "agent_setup"
         detail = "agent setup did not finish"
     elif reward is None and not agent_truncated and (
-        exception_type in VERIFIER_EXCEPTION_TYPES
+        exception_phase == "verifier"
         or (
             _dict(trial.get("verifier")).get("started_at")
             and not _phase_finished(trial, "verifier")
         )
     ):
-        # R6b: the verifier raised or never finished and left no valid reward.
-        # A valid reward file means grading finished before the error (the
-        # sandbox contract: an unfinished verifier writes no reward file), so
-        # the score stands and the agent-side rules below decide the status.
+        # R6b: the verifier phase failed or never finished and left no valid
+        # reward. A valid reward file means grading finished before the error
+        # (the sandbox contract: an unfinished verifier writes no reward file),
+        # so the score stands and the agent-side rules below decide the status.
         # An agent that hit its turn or time limit stays truncated (R8/R9)
         # even when the verifier then failed; its trajectory is kept.
         status, termination, stage = "failed", "verifier_failed", "verifier"
@@ -1358,13 +1484,18 @@ def parse_harbor_result(
         detail = str(exception.get("exception_message") or "agent execution timed out")
     elif agent_exit.parser is not None and agent_exit.reason == "api_error":
         # R10a: the agent stopped because the upstream API failed, so the
-        # verifier's 0 is not a statement about the model's ability.
-        status, termination, stage = "failed", "api_error", "agent"
+        # verifier's 0 is not a statement about the model's ability. A positive
+        # score still shows the task was done before the interruption, so it
+        # is kept; termination stays api_error to keep these sessions countable.
         detail = _api_error_detail(agent_exit)
-    elif not exception_type or exception_type in VERIFIER_EXCEPTION_TYPES:
-        # R10b: the agent log gives no verdict and Harbor recorded no agent
-        # exception, so the reward file decides. A verifier-phase exception
-        # only reaches here with a valid reward (R6b).
+        if reward is not None and reward > 0:
+            status, termination, stage = "succeeded", "api_error", None
+        else:
+            status, termination, stage = "failed", "api_error", "agent"
+    elif exception_phase != "agent":
+        # R10b: the agent log gives no verdict and the recorded exception, if
+        # any, belongs to the verifier phase, so the reward file decides. A
+        # verifier-phase exception only reaches here with a valid reward (R6b).
         status, termination, stage, detail = _reward_decision(reward_reject)
     else:
         # R10c
@@ -1424,6 +1555,25 @@ def parse_harbor_result(
             "grade": grade,
         },
     )
+
+
+def _exception_phase(trial: dict[str, Any]) -> str | None:
+    """Return the phase a trial exception belongs to: agent, verifier or None.
+
+    Harbor keeps only the first exception, so the phase of the recorded
+    exception is the earliest failing phase. The verifier start time is the
+    boundary; the type list is only a fallback when a timestamp is missing.
+    """
+    exception = _dict(trial.get("exception_info"))
+    if not exception:
+        return None
+    occurred = _parse_time(exception.get("occurred_at"))
+    verifier_started = _parse_time(_dict(trial.get("verifier")).get("started_at"))
+    if occurred is not None and verifier_started is not None:
+        return "verifier" if occurred >= verifier_started else "agent"
+    if str(exception.get("exception_type") or "") in VERIFIER_EXCEPTION_TYPES:
+        return "verifier"
+    return "agent"
 
 
 def _reward_decision(reward_reject: str | None) -> tuple[str, str, str | None, str]:

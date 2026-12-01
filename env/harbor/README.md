@@ -15,6 +15,14 @@ runner 按 `dataset.task_id` 在 `bundle_root` 下按约定定位 task 目录，
 脚本导入镜像归档，写 `infra/preparation.json` 后用同一个 Docker 连接运行一次 Harbor，
 再把 Harbor 结果转换为 SimulationStartResult。
 
+外层运行模式由环境变量 `SAFACTORY_DOCKER_MODE` 选择，缺省为 `rjob`：
+
+- `rjob`：runner 自己启动 nested dockerd（`fuse-overlayfs`），即上面的链路。
+- `sandbox`：一个 episode 对应一个 Sandbox 实例，runner 在 `/var/run/docker.sock` 上启动
+  dockerd，存储 driver 由 Sandbox 镜像决定（见 `*_start.sandbox.yaml`）。
+- `docker`：连接已在运行的 daemon（`DOCKER_HOST`，缺省 `/var/run/docker.sock`），runner
+  不启动也不停止它。
+
 ## 2. 文件入口
 
 | 文件 | 职责 |
@@ -27,13 +35,14 @@ runner 按 `dataset.task_id` 在 `bundle_root` 下按约定定位 task 目录，
 | [templates/verify_harbor_run.sh](templates/verify_harbor_run.sh) | 不含 SAfactory 框架的复现脚本，执行同一条 `harbor run -c` |
 | `*_config.rjob.yaml` | dataset、bundle、`harbor_template` 和 runner 参数（`env_params`） |
 | `*_start.rjob.yaml` | RJob 资源、挂载、容器环境、runner 注入和模板投递（`embedded_files`） |
+| `*_config.sandbox.yaml` / `*_start.sandbox.yaml` | Sandbox 模式下的对应配置：前者同 `*_config.rjob.yaml`，后者声明 `SAFACTORY_DOCKER_MODE: "sandbox"`、Sandbox 资源和模板投递（`sandbox.embedded_files`） |
 
 ## 3. 自描述 bundle 与任务定位
 
 runner 把上游交付的 bundle 视为自描述目录，按约定定位单个任务：
 
 ```text
-<bundle_root>/<task_id>/<profile_subdir>        ← Harbor --path 指向的 task 目录
+<bundle_root>/<task_id>/<profile_subdir>        ← Harbor `tasks[].path` 指向的 task 目录
 <bundle_root>/bin/load_shared_images.py         ← legacy 模式必需，加载共享镜像归档
 <bundle_root>/bin/load_image.py                 ← 两种模式都必需，加载本任务镜像
 <bundle_root>/<shared_images_subdir>/           ← 共享镜像归档目录（仅 legacy 模式使用）
@@ -77,6 +86,7 @@ flatten 都由脚本处理）。runner 只把它们接到本 episode 的 dockerd
 | `image_load_mode` | `legacy`（默认，两个 loader）或 `task`（只调用 `bin/load_image.py`），见 §3 |
 | `runtime_env` | 透传给 Harbor 进程的公开环境变量；禁止覆盖模型凭据、`PATH`/`HOME`/`BASH_ENV`/`ENV`，以及 `DOCKER_`/`SAFACTORY_`/`LD_`/`PYTHON` 前缀；`HARBOR_*` 允许 |
 | `harbor_template` | Harbor job 模板的绝对路径；缺省时按 `SAFACTORY_HARBOR_TEMPLATE` → `runner.py` 同级 `templates/harbor_template.yaml` → `/opt/safactory-harbor/templates/harbor_template.yaml` 查找 |
+| `use_opencode_offline` | 为真且未设置 `harbor_template` 时，使用 `runner.py` 同级的 `templates/harbor_config.opencode-offline.yaml`，见 [docs/OPENCODE_OFFLINE.md](docs/OPENCODE_OFFLINE.md) |
 | `reward_key` | verifier reward 字段名，默认 `reward` |
 | `timeout_s` | runner 等待 `harbor run` 的时限，默认 900，必须为正 |
 
@@ -101,7 +111,7 @@ Runner 只做两件事：渲染模板、执行 `-c`。
   模板，不需要改 Runner。
 - 模板由启动配置投递到 `/opt/safactory-harbor/templates/`（RJob 用
   `rjob.embedded_files`，Sandbox 用 `sandbox.embedded_files`），并用
-  `SAFACTORY_HARBOR_TEMPLATE` 指明文件名。
+  `SAFACTORY_HARBOR_TEMPLATE` 指明模板的绝对路径。
 - `jobs_dir` 在模板里写成相对路径 `harbor/jobs`：runner 把 Harbor 的 cwd 设为
   episode 目录，所以 job 仍然落在 `<episode>/harbor/jobs/`。
 - `--yes` 只用于跳过 Harbor 的 host environment access 确认，与 `-c` 不冲突。
@@ -109,9 +119,6 @@ Runner 只做两件事：渲染模板、执行 `-c`。
   列表（`harbor/cli/jobs.py` 中 `config["agents"] = []`），模板内容随之失效。
 - `agents[].override_timeout_sec` 没有对应的 `harbor run` flag（只有 `trials` /
   `exec` 子命令有 `--agent-timeout`），这也是必须走配置的原因之一。
-- 已用运行镜像的 Harbor 0.23.0 对全部模板跑过 `harbor run --print-config -c`，
-  确认 `override_timeout_sec`、`environment.mounts[].read_only`、`tasks[].path`
-  均能通过校验。
 
 单独验证同一条命令：`templates/verify_harbor_run.sh` 不含任何 SAfactory 框架代码，
 只做与 Runner 相同的渲染与执行，可直接交给沙箱团队复现。
@@ -162,13 +169,19 @@ environment:
   Task 内可写的 `CODEX_HOME`；源目录只读挂载，不作为 `CODEX_HOME`。
 - `config.toml` 中引用附属文件时，使用 Task 内路径
   `/opt/safactory-codex-config/<file>`。
+- `kwargs.config` 也可以直接写成内联对象（如 `model_catalog_json`、
+  `model_context_window`），现有 codex 批次模板（`templates/*_codex_*_harbor_job.yaml`）
+  采用这种写法，只挂载配置目录以提供模型目录 JSON。
 - 该目录必须在 RJob 内可见：start YAML 需将对应 GPFS 路径挂入 RJob 的同一路径。
 
 ## 7. 运行环境前提
 
-- nested dockerd 需要 root 和 `/dev/fuse`：start YAML 必须是 `privileged: true` 并声明
+- `rjob` 模式的 nested dockerd 需要 root 和 `/dev/fuse`：start YAML 必须是 `privileged: true` 并声明
   `brainpp.cn/fuse=1`。runner 用 `--storage-driver=fuse-overlayfs --data-root=/docker-data`
-  启动 dockerd，并校验实际 driver 为 `fuse-overlayfs`。
+  启动 dockerd，并把 daemon 报告的实际 driver 记入 `infra/preparation.json` 的
+  `docker_driver`（只要求非空，不校验取值）。
+- `sandbox` 模式需要 root，镜像内有 `docker`、`dockerd`；不要求 `/dev/fuse`，runner 不传
+  storage driver 参数。
 - bundle 及其 symlink 目标必须以真实绝对路径挂入 RJob，绝对 symlink 才能在 RJob 内解析；
   symlink-farm bundle 需把每个目标根都挂上（见 `*_start.rjob.yaml` 的 `mount_config`）。
 
@@ -186,9 +199,9 @@ environment:
 
 | status | 含义 | `total_reward` |
 | --- | --- | --- |
-| `succeeded` | 沙箱启动、agent 运行、verifier 判分、reward 写出四步全部正常完成 | verifier reward（[0,1]） |
-| `truncated` | agent 已开始运行，之后被时限或轮次上限截断 | reward 有效时为 verifier reward（[0,1]），否则 `null` |
-| `failed` | 其他所有情况（含判分未产出有效 reward、agent 因 API 错误中断） | `null` |
+| `succeeded` | 沙箱启动、agent 运行、verifier 判分、reward 写出四步全部正常完成；或 agent 因 API 错误中断但 verifier 写出了正分（R10a） | verifier reward（[0,1]） |
+| `truncated` | agent 已开始运行，之后被时限或轮次上限截断 | verifier reward（[0,1]）；无有效 reward 时为 `null` |
+| `failed` | 其他所有情况（含判分未产出有效 reward、agent 因 API 错误中断且没有正分） | `null` |
 
 要点：
 
@@ -196,9 +209,10 @@ environment:
   的退出码 Harbor 不读取，runner 进程恒返回 0。
 - **有效 reward 由 runner 直接读文件判断**，不只看 trial 的 `verifier_result`：
   要求 `verifier.started_at` 非空、`reward.json`（优先）或 `reward.txt` 存在、文件
-  mtime 不早于 `verifier.started_at`（排除 agent 预先写入的旧文件）、内容按 Harbor
-  规则可解析、值在 `[0,1]` 内。任一不满足即 `harbor_reward=null`、
-  `termination=verifier_failed`、`failure_stage=verifier`。**不写 0 分顶替。**
+  mtime 不早于 `verifier.started_at`（容差 2s，排除 agent 预先写入的旧文件）、内容按 Harbor
+  规则可解析、值在 `[0,1]` 内。任一不满足即 `harbor_reward=null`，按判定表落到
+  `termination=verifier_failed`、`failure_stage=verifier`（已判为 `truncated` 的会话
+  保持 `truncated`，`total_reward=null`）。**不写 0 分顶替。**
   解析规则与 Harbor 0.25 一致：`reward.json` 必须是对象且所有值为有限数，
   `reward.txt` 只能是一个有限浮点数且固定只提供 `reward` 键（配了自定义
   `reward_key` 的任务不能用 txt 交分）；空文件、非 UTF-8、标量 JSON 都按
@@ -212,15 +226,16 @@ environment:
   | R2 | runner 时限触发，agent 已开始 | truncated | `runner_timeout` | — |
   | R3 | runner 时限触发，agent 未开始 | failed | `runner_timeout` | 停留的阶段 |
   | R4 | 无 trial 目录或无 trial result | failed | `harbor_error` | `harbor_start` |
-  | R5 | `environment_setup` 未结束 | failed | `env_failed` | `environment` |
+  | R5 | `environment_setup` 未结束或 `agent_setup` 未开始 | failed | `env_failed` | `environment` |
   | R6 | `agent_setup` 未结束或 agent 未开始 | failed | `agent_setup_failed` | `agent_setup` |
-  | R6b | 无有效 reward，agent 未被截断（非 `max_turns`、非 `AgentTimeoutError`），且 `exception_info` 属于 verifier 异常类型或 verifier 已开始但未结束 | failed | `verifier_failed` | `verifier` |
+  | R6b | 无有效 reward，agent 未被截断（非 `max_turns`、非 `AgentTimeoutError`），且异常阶段为 verifier 或 verifier 已开始但未结束 | failed | `verifier_failed` | `verifier` |
   | R7 | agent 结束记录为 `completed` | 进 R11 | — | — |
   | R8 | `max_turns` | truncated | `max_turns` | — |
   | R9 | `exception_type=AgentTimeoutError` | truncated | `agent_timeout` | — |
-  | R10a | 有解析器的 agent 结束原因是 `api_error` | failed | `api_error` | `agent` |
-  | R10b | agent 日志无结论，且 Harbor 未记异常或只记了 verifier 异常类型 | 进 R11 | — | — |
-  | R10c | 其余 agent 阶段异常 | failed | `agent_error` | `agent` |
+  | R10a | agent 结束原因是 `api_error`，有效 reward 大于 0 | succeeded | `api_error` | — |
+  | R10a | agent 结束原因是 `api_error`，reward 为 0、缺失或无效 | failed | `api_error` | `agent` |
+  | R10b | agent 日志无结论，且没有异常记录或异常阶段为 verifier（此时 reward 必然有效） | 进 R11 | — | — |
+  | R10c | 其余情况（异常阶段为 agent） | failed | `agent_error` | `agent` |
   | R11 | reward 有效 | succeeded | `completed` | — |
   | R12 | 其余 | failed | `verifier_failed` | `verifier` |
 
@@ -235,6 +250,15 @@ environment:
   `sandbox_command`、`rjob_wait_terminal`）且没有 reward 时记 failed，不写分数。
 - **R7 先于 R9**：agent 已正常结束、只是进程晚于时限退出，按 succeeded 处理，
   `AgentTimeoutError` 记入 `harbor_warnings`。
+- **异常阶段按时间判定**：`exception_info.occurred_at` 不早于 `verifier.started_at` 记为
+  verifier 阶段，早于则记为 agent 阶段。Harbor 只保留第一个异常，所以这也是流程中最早
+  出错的阶段。两个时间任一缺失或无法解析时，回退到 `VERIFIER_EXCEPTION_TYPES` 类型清单
+  （在清单内按 verifier，否则按 agent）。有无解析器的 agent 走同一条规则。
+- **truncated 会话保留有效的 verifier reward**：`total_reward` 取 reward 文件的值，下游以
+  `truncated` 字段区分；`rule_evaluator.py` 对 `succeeded` 和 `truncated` 都计分。
+- **API 中断但有正分时记分**（R10a）：verifier 写出大于 0 的有效 reward，说明任务在中断前
+  已完成，记 `succeeded` 并保留分数，`termination` 仍为 `api_error` 供统计区分；0 分不能
+  说明模型能力，仍记 `failed`、不记分。
 - **API 错误只在未截断时生效**（R8/R9 先于 R10a）。运行中报错但重试后正常完成的任务
   由 R7 先命中，尾部重试痕迹只记 `agent_exit.retrying_at_end` 供统计。
 - `harbor_fatal_errors` **非空当且仅当 `status=failed`**（`rule_evaluator.py` 以它为空
@@ -242,7 +266,7 @@ environment:
 
 ### 8.2 agent 结束原因
 
-`<trial>/agent/claude-code.txt`（或 `codex.txt`）是 stream-json 全量输出，长任务可达
+`<trial>/agent/claude-code.txt`（或 `codex.txt`、`opencode.txt`）是 stream-json 全量输出，长任务可达
 数十 MB，因此只读末尾 64 KiB 内的最后 20 个非空行：
 
 - **claude-code**：窗口内最后一条 `type=result` 记录。以 `terminal_reason` 为准
@@ -255,12 +279,17 @@ environment:
   `session_closed` / `quota` / `server_error` / `other`，仅用于统计。
 - **codex**：`turn.completed` → `completed`；`turn.failed` / `error` →
   `api_error`（如 `exceeded retry limit, last status: 429` 归为 `rate_limit`）。
-- 没有解析器的 agent（如 `opencode`，日志 `opencode.txt`）记 `reason=unknown,
-  parser=null`，日志存在时仍填 `source`，作为 agent 阶段已开始的证据（R2/R3）；
-  状态按 R10b/R10c 回退到 Harbor 的 `exception_info`；解析器内部任何异常都捕获为 `unknown` 并记入
-  `harbor_warnings`，不影响 episode 正常写出。
-- Harbor 0.23.0 的 `exception_type` 是对 agent 全量 stdout 做正则首命中，业务文本会被
-  误分类为 `ApiRateLimitError`/`UnknownApiError`，所以 `exception_type` 只记录，不参与
+- **opencode**：`opencode run --format=json` 的事件流，按顺序回放窗口内的事件，最后一个
+  给出结论的事件生效。`step_finish` 的 `part.reason=stop` → `completed`；其他取值记
+  `other:<值>`（`tool-calls` 表示这一轮以工具调用结束、后面还有下一轮，不是终态）；
+  `step_start` 之后没有 `step_finish` 记 `unknown`；`error` 事件 → `api_error`，错误文本取
+  `error.data.message`，`statusCode` 记入 `api_error_status`。`error` 事件可能带回整个请求体
+  （如 base64 图片）而单行超过 64 KiB，此时窗口内没有完整行，改读最后一行的开头 8 KiB
+  识别事件类型和错误文本。
+- 没有解析器的 agent 记 `reason=unknown, parser=null`，日志存在时仍填 `source`，作为 agent
+  阶段已开始的证据（R2/R3）；状态按 R10b/R10c 由异常阶段决定。解析器内部任何异常都捕获为
+  `unknown` 并记入 `harbor_warnings`，不影响 episode 正常写出。
+- 解析器给出结论（`completed`、`max_turns`、`api_error`）时，`exception_type` 只记录，不参与
   判定（例外是 R9 的 `AgentTimeoutError`，它来自 Harbor 自己的计时）。
 
 ### 8.3 细粒度判分项 `[GRADE]`
@@ -276,11 +305,12 @@ environment:
 `stage_timing`、`evidence{trial_result,agent_log,verifier_stdout,reward_file}`，便于从
 结果库回查文件。
 
-- 超时：向 Harbor 发 SIGTERM，最多等待 30s 让取消写入稳定，结果标记 `truncated`。
+- 超时：向 Harbor 发 SIGTERM，最多等待 30s 让取消写入稳定；agent 已开始时结果标记
+  `truncated`（R2），否则为 `failed`（R3）。
 
 ## 9. runner.py workflow
 
-runner 以 `/opt/harbor-env/bin/python runner.py` 在 RJob 容器内作为 episode 入口运行，
+runner 以 `/opt/harbor-env/bin/python runner.py` 在 RJob 容器（Sandbox 模式为 Sandbox 实例）内作为 episode 入口运行，
 `main()` 按固定顺序把一条请求跑成一个 SimulationStartResult：
 
 1. **注册信号处理** —— 给 `SIGTERM`/`SIGINT` 装 handler；收到即 `nested.cleanup()`
@@ -295,10 +325,13 @@ runner 以 `/opt/harbor-env/bin/python runner.py` 在 RJob 容器内作为 episo
 4. **校验 task** —— 建 `episode_dir`，`validate_task_record()` 检查 task 目录存在且
    含 `task.toml`、`instruction.md`、`tests/test.sh` 和 `environment/`，缺任一项即失败，
    不启动 dockerd。
-5. **起 nested dockerd** —— `nested.start()` 要求 root 和 `/dev/fuse`，以
-   `--storage-driver=fuse-overlayfs --data-root=/docker-data` 启动 dockerd，最多重试
-   120 次（每轮 `sleep 0.5s`、每次 `docker info` 超时 5s）等 daemon 就绪，并校验实际
-   driver 为 `fuse-overlayfs`。daemon 连接只通过显式的 Unix `DOCKER_HOST` 暴露给后续步骤。
+5. **起 nested dockerd** —— `nested.start()` 按 `SAFACTORY_DOCKER_MODE` 分支（§1）。`rjob`
+   模式要求 root 和 `/dev/fuse`，以
+   `--storage-driver=fuse-overlayfs --data-root=/docker-data` 启动 dockerd；`sandbox` 模式
+   要求 root，只传 `--host`；`docker` 模式不启动 dockerd。随后最多等待 120s（每轮失败后
+   `sleep 1s`）等 daemon 就绪：依次执行 `docker version`（超时 5s，daemon 不可达时返回非零，
+   作为就绪判据）、`docker info --format '{{.Driver}}'`（超时 5s，driver 须非空）和
+   `docker compose version`（超时 20s）。daemon 连接只通过显式的 Unix `DOCKER_HOST` 暴露给后续步骤。
 6. **加载镜像** —— `load_task_images()` 以隔离模式（`python -I`）运行 bundle 自带的
    loader（legacy：`bin/load_shared_images.py` 和 `bin/load_image.py`；task：只运行
    `bin/load_image.py`），经 `DOCKER_HOST` 接到本 episode
@@ -318,7 +351,8 @@ runner 以 `/opt/harbor-env/bin/python runner.py` 在 RJob 容器内作为 episo
 10. **解析结果** —— `parse_harbor_result()` 按 §8.1 的 R1–R12 判定表定 `status`：
     trial 目录按目录发现（超时被杀时 `result.json` 可能没落盘），agent 结束原因由
     §8.2 的解析器从尾部窗口得出，reward 由 §8.1 的五项检查从 reward 文件本身得出，
-    `[GRADE]` 由 §8.3 从 `test-stdout.txt` 解析。`total_reward` 仅 succeeded 有值。
+    `[GRADE]` 由 §8.3 从 `test-stdout.txt` 解析。`total_reward` 在 succeeded 和 truncated
+    且 reward 有效时有值，failed 恒为 `null`。
 11. **异常兜底与清理** —— 任一步抛异常走 `_failure()`（`termination=prepare_failed`、
     `total_reward=null`），带上已知 `task_id` 和 `timed_out`；`finally` 里
     `nested.cleanup()` 停 Harbor 与 dockerd。
@@ -329,7 +363,7 @@ runner 以 `/opt/harbor-env/bin/python runner.py` 在 RJob 容器内作为 episo
 ## 10. Harbor 镜像内部 workflow
 
 runner 调用的 `harbor run` 在同一个运行时镜像内执行（`harbor_config.rjob.yaml` 的
-`env_image`，含 `/opt/harbor-env` 下的 Harbor CLI 与 Python）。Harbor 把 `--path`
+`env_image`，含 `/opt/harbor-env` 下的 Harbor CLI 与 Python）。Harbor 把模板 `tasks[].path`
 指向的 task 跑成**一个 trial**，阶段划分与各阶段起止时间可在 trial `result.json` 中看到
 （`environment_setup` / `agent_setup` / `agent_execution` / `verifier`），各阶段预算由
 task 自身 `task.toml` 声明：
@@ -338,21 +372,22 @@ task 自身 `task.toml` 声明：
    `build_timeout_sec`、`[agent].timeout_sec`、`[verifier]` 的 `topology` /
    `environment_mode` / `timeout_sec`，以及 task 目录内的 `docker-compose.yaml`、
    `instruction.md`、`tests/test.sh`、`environment/`。
-2. **environment_setup** —— 以 `--env docker` 在 nested daemon 上拉起 Compose 服务、
+2. **environment_setup** —— 以模板的 `environment.type: docker` 在 nested daemon 上拉起 Compose 服务、
    网络与容器，挂载 task 工作目录。镜像引用的 tag 必须已由 runner 调用的 bundle loader（§3、§9 第 6 步）加载进 daemon，
    Harbor 自身不加载归档；
    `environment_mode=shared` 表示 Agent 与 verifier 共用同一套环境容器。
 3. **agent_setup** —— 把 Agent runtime 以只读 bind 挂进 Agent 容器
-   （`--mounts`，如 claude-code 的 binary 挂到 `/usr/local/bin/claude`），注入经
-   `--ae` 传入的 `agent_env`，并准备 Agent 自身的配置目录（例如 `CLAUDE_CONFIG_DIR`、
+   （模板的 `environment.mounts`，如 claude-code 的 binary 挂到 `/usr/local/bin/claude`），注入
+   模板 `agents[].env` 声明的环境变量，并准备 Agent 自身的配置目录（例如 `CLAUDE_CONFIG_DIR`、
    codex 的 `CODEX_HOME`）。
 4. **agent_execution** —— 在 Agent 容器内启动 Agent 适配器（claude-code 形如
    `claude --output-format=stream-json --print …`），模型请求经 `*_BASE_URL` 指向的
    Gateway 转发；Agent 在环境容器里按 `instruction.md` 执行任务。过程写
    `agent/claude-code.txt`、`agent/trajectory.json`、`agent/sessions`。
 5. **verifier** —— 运行 task 的 `tests/test.sh`，产出 `verifier_result.rewards`
-   （落 `verifier/reward.txt`、`verifier/test-stdout.txt`）；`environment_mode` 决定校验
-   是复用 shared 环境还是起 isolated 容器。runner 从此处的 `rewards[reward_key]` 取分。
+   （落 `verifier/reward.json` 或 `verifier/reward.txt`、`verifier/test-stdout.txt`）；`environment_mode` 决定校验
+   是复用 shared 环境还是起 isolated 容器。runner 直接读此处的 reward 文件并取
+   `reward_key` 对应的值（§8.1），不依赖 `verifier_result`。
 6. **汇总产物** —— Harbor 写 job 级 `result.json`（`stats`、`evals`、`reward_stats`）、
    trial 级 `result.json`（含各阶段起止、`agent_result` 的 token/cost、
    `verifier_result`）、`artifacts/manifest.json` 及各容器日志，供 runner 回读（§8）。
