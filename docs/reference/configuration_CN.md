@@ -77,7 +77,7 @@ python launcher.py \
 | Docker | `--docker-startup-concurrency` | `8` | Docker 启动操作最大并发。 |
 | Docker | `--cleanup-docker-container` / `--no-cleanup-docker-container` | `true` | 完成后删除 rollout 容器。 |
 | Docker | `--cleanup-stale-docker-containers` / `--no-cleanup-stale-docker-containers` | `true` | 启动时清理同 job 的旧 Safactory 容器。 |
-| Timeout | `--agent-start-timeout-s` | `43200.0` | 单个 episode 的保底时限；各环境自行设置更紧的时限。 |
+| Timeout | `--agent-start-timeout-s` | `28800.0` | 单个 episode 的保底时限；各环境自行设置更紧的时限。 |
 | Timeout | `--agent-start-timeout-grace-s` | `120.0` | 外层额外超时预算。 |
 | Timeout | `--container-refill-timeout-s` | `300.0` | 释放并补充一个运行时资源的最大时间。 |
 | Timeout | `--row-wait-timeout-s` | `60.0` | refill 时等待新增 DB 行的最大时间。 |

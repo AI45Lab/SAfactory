@@ -77,7 +77,7 @@ For the first smoke test, use `env/geo3k/datasets/geo3k_sample.jsonl` in a local
 | Docker | `--docker-startup-concurrency` | `8` | Max concurrent Docker startup operations. |
 | Docker | `--cleanup-docker-container` / `--no-cleanup-docker-container` | `true` | Remove rollout containers after completion. |
 | Docker | `--cleanup-stale-docker-containers` / `--no-cleanup-stale-docker-containers` | `true` | Remove stale Safactory containers for the same job at startup. |
-| Timeout | `--agent-start-timeout-s` | `43200.0` | Backstop limit for one episode; environments enforce their own, tighter limits. |
+| Timeout | `--agent-start-timeout-s` | `28800.0` | Backstop limit for one episode; environments enforce their own, tighter limits. |
 | Timeout | `--agent-start-timeout-grace-s` | `120.0` | Extra outer timeout budget. |
 | Timeout | `--container-refill-timeout-s` | `300.0` | Max time to release and replace one runtime resource. |
 | Timeout | `--row-wait-timeout-s` | `60.0` | Max time to wait for new DB rows while refilling. |

@@ -120,7 +120,7 @@ def parse_simulation_args(argv: Sequence[str] | None = None) -> argparse.Namespa
     parser.add_argument(
         "--agent-start-timeout-s",
         type=float,
-        default=43200.0,
+        default=28800.0,
         help=(
             "Backstop limit for one episode. Environments enforce their own, "
             "tighter limits; this one only stops a runner that no longer returns."

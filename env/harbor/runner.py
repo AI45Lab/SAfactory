@@ -634,7 +634,7 @@ def resolve_run_spec(request: dict[str, Any]) -> RunSpec:
     ).rstrip("/")
 
     reward_key = _required_text(params.get("reward_key", "reward"), "reward_key")
-    timeout_s = int(params.get("timeout_s", 36000))
+    timeout_s = int(params.get("timeout_s", 21600))
     if timeout_s <= 0:
         raise RuntimeError("timeout_s must be positive")
     result_path_text = os.environ.get(RESULT_PATH_ENV, "").strip()
