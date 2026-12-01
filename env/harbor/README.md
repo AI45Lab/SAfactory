@@ -78,7 +78,7 @@ flatten 都由脚本处理）。runner 只把它们接到本 episode 的 dockerd
 | `runtime_env` | 透传给 Harbor 进程的公开环境变量；禁止覆盖模型凭据、`PATH`/`HOME`/`BASH_ENV`/`ENV`，以及 `DOCKER_`/`SAFACTORY_`/`LD_`/`PYTHON` 前缀；`HARBOR_*` 允许 |
 | `harbor_template` | Harbor job 模板的绝对路径；缺省时按 `SAFACTORY_HARBOR_TEMPLATE` → `runner.py` 同级 `templates/harbor_template.yaml` → `/opt/safactory-harbor/templates/harbor_template.yaml` 查找 |
 | `reward_key` | verifier reward 字段名，默认 `reward` |
-| `timeout_s` | Harbor 超时，默认 900，必须为正 |
+| `timeout_s` | runner 等待 `harbor run` 的时限，默认 900，必须为正 |
 
 Agent 相关参数（`agent`、`agent_import_path`、`model`、`reasoning_effort`、
 `capture_http`、`agent_runtime`、`codex_config_dir`、`agent_env`、
@@ -187,7 +187,7 @@ environment:
 | status | 含义 | `total_reward` |
 | --- | --- | --- |
 | `succeeded` | 沙箱启动、agent 运行、verifier 判分、reward 写出四步全部正常完成 | verifier reward（[0,1]） |
-| `truncated` | agent 已开始运行，之后被时限或轮次上限截断 | `null` |
+| `truncated` | agent 已开始运行，之后被时限或轮次上限截断 | reward 有效时为 verifier reward（[0,1]），否则 `null` |
 | `failed` | 其他所有情况（含判分未产出有效 reward、agent 因 API 错误中断） | `null` |
 
 要点：
@@ -214,16 +214,25 @@ environment:
   | R4 | 无 trial 目录或无 trial result | failed | `harbor_error` | `harbor_start` |
   | R5 | `environment_setup` 未结束 | failed | `env_failed` | `environment` |
   | R6 | `agent_setup` 未结束或 agent 未开始 | failed | `agent_setup_failed` | `agent_setup` |
-  | R6b | `exception_info` 属于 verifier 异常类型，或 verifier 已开始但未结束 | failed | `verifier_failed` | `verifier` |
+  | R6b | 无有效 reward，agent 未被截断（非 `max_turns`、非 `AgentTimeoutError`），且 `exception_info` 属于 verifier 异常类型或 verifier 已开始但未结束 | failed | `verifier_failed` | `verifier` |
   | R7 | agent 结束记录为 `completed` | 进 R11 | — | — |
   | R8 | `max_turns` | truncated | `max_turns` | — |
   | R9 | `exception_type=AgentTimeoutError` | truncated | `agent_timeout` | — |
   | R10a | 有解析器的 agent 结束原因是 `api_error` | failed | `api_error` | `agent` |
-  | R10b | agent 日志无结论且 Harbor 未记异常 | 进 R11 | — | — |
+  | R10b | agent 日志无结论，且 Harbor 未记异常或只记了 verifier 异常类型 | 进 R11 | — | — |
   | R10c | 其余 agent 阶段异常 | failed | `agent_error` | `agent` |
   | R11 | reward 有效 | succeeded | `completed` | — |
   | R12 | 其余 | failed | `verifier_failed` | `verifier` |
 
+- **有效 reward 文件一律采用**：沙箱约定 verifier 未跑完不写 reward 文件，所以文件有效
+  即表示判分已完成，verifier 之后抛出的异常只记入 `harbor_warnings`。
+- **截断优先于 verifier 失败**：agent 已到轮次或时限上限（R8/R9）时，verifier 失败不把
+  状态改成 failed，仍记 truncated、`total_reward=null`，原因写入 `harbor_warnings`
+  （`truncated without a valid reward: ...`）。
+- **truncated 的入库分数**：有 reward 时写 verifier 分数并标 `is_truncated=True`；没有
+  reward 时写 `-1`（`evaluator.eval_types.TRUNCATED_NO_REWARD_SCORE`）并标
+  `is_truncated=True`，与判出的 0 分区分。外层超时（`timeout_layer` 为 `docker_exec`、
+  `sandbox_command`、`rjob_wait_terminal`）且没有 reward 时记 failed，不写分数。
 - **R7 先于 R9**：agent 已正常结束、只是进程晚于时限退出，按 succeeded 处理，
   `AgentTimeoutError` 记入 `harbor_warnings`。
 - **API 错误只在未截断时生效**（R8/R9 先于 R10a）。运行中报错但重试后正常完成的任务
