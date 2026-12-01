@@ -52,12 +52,12 @@ _SANDBOX_DEFAULT_CONFIG: Dict[str, Any] = {
     "api_key_env": "OPEN_SANDBOX_API_KEY",
     "gateway_base_url": "",
     "command_port": 44772,
-    "lifecycle_minutes": 540,
+    "lifecycle_minutes": 120,
     "request_timeout_s": 60.0,
     "create_timeout_s": 600.0,
     "bootstrap_timeout_s": 120.0,
     "cancel_timeout_s": 10.0,
-    "command_timeout_s": 28800.0,
+    "command_timeout_s": 720.0,
     "startup_concurrency": 8,
     "cleanup_on_finish": True,
     "use_server_proxy": True,
@@ -309,12 +309,6 @@ def _normalize_sandbox_config(
         if raw_value is None:
             raw_value = global_cfg.get(key) or _SANDBOX_DEFAULT_CONFIG[key]
         merged[key] = max(minimum, float(raw_value))
-    if agent_cfg.get("command_timeout_s") is None and not global_cfg.get("command_timeout_s"):
-        # The default is a backstop, so it follows a shorter configured
-        # lifecycle instead of rejecting it.
-        merged["command_timeout_s"] = max(
-            1.0, min(merged["command_timeout_s"], merged["lifecycle_minutes"] * 60 - 600.0)
-        )
     for key in _SANDBOX_BOOL_KEYS:
         merged[key] = _as_bool(merged[key], default=bool(_SANDBOX_DEFAULT_CONFIG[key]))
     entrypoint = merged["idle_entrypoint"]

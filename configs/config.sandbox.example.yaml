@@ -23,12 +23,12 @@ sandbox:
     allow: []
     deny: []
 
-  lifecycle_minutes: 540
+  lifecycle_minutes: 120
   request_timeout_s: 60
   create_timeout_s: 600
   bootstrap_timeout_s: 120
   cancel_timeout_s: 10
-  command_timeout_s: 28800
+  command_timeout_s: 720
   startup_concurrency: 8
   # Each episode gets one instance; its runner command executes through execd.
   idle_entrypoint: ["tail", "-f", "/dev/null"]
