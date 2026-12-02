@@ -5,6 +5,7 @@ import logging
 import math
 import os
 import re
+import sys
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
@@ -163,9 +164,10 @@ def _normalize_rjob_config(section: Dict[str, Any]) -> Dict[str, Any]:
 
 def load_sandbox_global_config(path: str) -> Dict[str, Any]:
     path = str(path or "").strip()
-    if not path:
-        return {}
-    cfg = load_yaml_file(str(_resolve_config_path(path)))
+    return _sandbox_config_section(load_yaml_file(str(_resolve_config_path(path)))) if path else {}
+
+
+def _sandbox_config_section(cfg: Dict[str, Any]) -> Dict[str, Any]:
     cluster = cfg.get("cluster") if isinstance(cfg.get("cluster"), dict) else {}
     section: Dict[str, Any] = {}
     if isinstance(cluster.get("sandbox"), dict):
@@ -178,6 +180,87 @@ def load_sandbox_global_config(path: str) -> Dict[str, Any]:
     if "network" in section:
         section["network"] = _normalize_sandbox_network(section["network"])
     return _canonicalize_sandbox_input(section)
+
+
+def normalize_input_storage(value: Any) -> Dict[str, Any]:
+    """Validate Launcher-side S3 configuration without reading credentials."""
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping) or set(value) - {
+        "prepare_timeout_s", "max_concurrent_preparations", "s3_profiles",
+    }:
+        raise ValueError("input_storage must contain only prepare_timeout_s, max_concurrent_preparations and s3_profiles")
+    prepare_timeout = value.get("prepare_timeout_s", 900.0)
+    max_concurrent = value.get("max_concurrent_preparations", 4)
+    if type(prepare_timeout) not in {int, float} or not 0 < prepare_timeout <= sys.float_info.max:
+        raise ValueError("input_storage.prepare_timeout_s must be positive and finite")
+    if type(max_concurrent) is not int or max_concurrent < 1:
+        raise ValueError("input_storage.max_concurrent_preparations must be a positive integer")
+    profiles = value.get("s3_profiles", {})
+    if not isinstance(profiles, Mapping):
+        raise ValueError("input_storage.s3_profiles must be a mapping")
+
+    normalized = {}
+    for name, profile in profiles.items():
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
+            raise ValueError("input_storage.s3_profiles names must be non-empty identifiers")
+        context = f"input_storage.s3_profiles.{name}"
+        if not isinstance(profile, Mapping) or set(profile) - {
+            "endpoint_url", "bucket", "prefix", "region_name", "addressing_style",
+            "access_key_id_env", "secret_access_key_env", "session_token_env", "url_ttl_s",
+        }:
+            raise ValueError(f"{context} must contain only supported S3 profile settings")
+        endpoint = profile.get("endpoint_url")
+        try:
+            parsed = urlsplit(endpoint) if isinstance(endpoint, str) else None
+            valid_endpoint = (
+                parsed and parsed.scheme in {"http", "https"} and parsed.hostname and parsed.port != 0
+                and parsed.username is None and parsed.password is None and parsed.path in {"", "/"}
+                and re.fullmatch(r"[a-z0-9._:-]+", parsed.hostname)
+                and not re.search(r"[\s\\?#\x00-\x1f\x7f]", endpoint)
+            )
+        except ValueError:
+            valid_endpoint = False
+        if not valid_endpoint:
+            raise ValueError(f"{context}.endpoint_url must be an HTTP or HTTPS origin without credentials")
+        bucket = profile.get("bucket")
+        if (not isinstance(bucket, str) or not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket)
+                or ".." in bucket):
+            raise ValueError(f"{context}.bucket must be a bucket name")
+        prefix = profile.get("prefix")
+        if (not isinstance(prefix, str) or not prefix or prefix != prefix.strip()
+                or re.search(r"[\\\x00-\x1f\x7f]", prefix)
+                or any(part in {"", ".", ".."} for part in prefix.split("/"))):
+            raise ValueError(f"{context}.prefix must be a non-empty relative S3 prefix without traversal")
+        region = profile.get("region_name", "us-east-1")
+        if not isinstance(region, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", region):
+            raise ValueError(f"{context}.region_name must be an S3 region name")
+        if profile.get("addressing_style", "path") != "path":
+            raise ValueError(f"{context}.addressing_style must be path to use the configured endpoint origin")
+        ttl = profile.get("url_ttl_s", 1800)
+        if type(ttl) is not int or not 1 <= ttl <= 604800:
+            raise ValueError(f"{context}.url_ttl_s must be an integer between 1 and 604800")
+
+        credentials = {}
+        for key in ("access_key_id_env", "secret_access_key_env", "session_token_env"):
+            name_in_env = profile.get(key, "")
+            if key == "session_token_env" and name_in_env == "":
+                continue
+            if not isinstance(name_in_env, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name_in_env):
+                raise ValueError(f"{context}.{key} must name an environment variable")
+            if name_in_env in credentials.values():
+                raise ValueError(f"{context} must use distinct environment variables for S3 credentials")
+            credentials[key] = name_in_env
+        normalized[name] = {
+            "endpoint_url": endpoint.rstrip("/"), "bucket": bucket, "prefix": prefix, "region_name": region,
+            "addressing_style": "path", "url_ttl_s": ttl, "session_token_env": "", **credentials,
+        }
+
+    return {
+        "prepare_timeout_s": float(prepare_timeout),
+        "max_concurrent_preparations": max_concurrent,
+        "s3_profiles": normalized,
+    } if normalized else {}
 
 
 def _normalize_sandbox_network(value: Any) -> Dict[str, List[str]]:
@@ -243,6 +326,10 @@ def _canonicalize_sandbox_input(
 ) -> Dict[str, Any]:
     """Validate input-only selectors and resolve aliases before merging scopes."""
     normalized = dict(section or {})
+    if "input_storage" in normalized:
+        raise ValueError(f"input_storage{context} must be configured at the top level of --sandbox-config")
+    if "protected_execd" in normalized:
+        raise ValueError(f"sandbox.protected_execd{context} is no longer supported; remove it")
     if "creation_mode" in normalized:
         raise ValueError(
             f"sandbox.creation_mode{context} is no longer supported; remove it: "
@@ -428,11 +515,10 @@ def load_simulation_run_config(args: Any) -> SimulationRunConfig:
         if mode == "rjob"
         else _normalize_rjob_config({})
     )
-    sandbox_section = (
-        load_sandbox_global_config(str(getattr(args, "sandbox_config", "") or ""))
-        if mode == "sandbox"
-        else {}
-    )
+    sandbox_path = str(getattr(args, "sandbox_config", "") or "").strip()
+    sandbox_yaml = load_yaml_file(str(_resolve_config_path(sandbox_path))) if mode == "sandbox" and sandbox_path else {}
+    sandbox_section = _sandbox_config_section(sandbox_yaml)
+    input_storage_config = normalize_input_storage(sandbox_yaml.get("input_storage"))
 
     pool_size, warm_pool_size, startup_submit_count, followup_submit_batch = derive_pool_sizing(
         configured_pool_size=int(args.pool_size),
@@ -555,6 +641,7 @@ def load_simulation_run_config(args: Any) -> SimulationRunConfig:
         ),
         rjob_config=rjob_section,
         sandbox_config=sandbox_section,
+        input_storage_config=input_storage_config,
         cleanup_docker_container=bool(getattr(args, "cleanup_docker_container", True)),
         cleanup_stale_docker_containers=bool(getattr(args, "cleanup_stale_docker_containers", True)),
         max_workers=max_workers,

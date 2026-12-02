@@ -361,6 +361,7 @@ class RunSpec:
     runtime_env: tuple[tuple[str, str], ...] = ()
     shared_images_subdir: str = DEFAULT_SHARED_SUBDIR
     image_load_mode: str = DEFAULT_IMAGE_LOAD_MODE
+    harbor_bin_on_pythonpath: bool = False
 
     @property
     def task_id(self) -> str:
@@ -526,6 +527,8 @@ class NestedDocker:
             **model_connection_env(self.agent, spec.gateway_url),
             **dict(spec.runtime_env),
         }
+        if spec.harbor_bin_on_pythonpath:
+            harbor_env["PYTHONPATH"] = str(spec.bundle_root / "bin")
         with spec.harbor_log_path.open("ab") as log:
             self.harbor_process = subprocess.Popen(
                 harbor_command(config_path),
@@ -621,6 +624,13 @@ def resolve_run_spec(request: dict[str, Any]) -> RunSpec:
     task_record = resolve_task_record(
         task_id, bundle_root, profile_subdir, IMAGE_LOAD_MODES[image_load_mode]
     )
+    harbor_bin_on_pythonpath = params.get("harbor_bin_on_pythonpath", False)
+    if type(harbor_bin_on_pythonpath) is not bool:
+        raise ValueError("harbor_bin_on_pythonpath must be a boolean")
+    if harbor_bin_on_pythonpath:
+        bin_dir = task_record.bundle_root / "bin"
+        if bin_dir.resolve() != bin_dir:
+            raise ValueError("Harbor Python module directory must be inside the bundle")
     # Optional public run-time variables for the Harbor process (no per-task
     # catalog any more); applies to every task of this run.
     runtime_env = _runtime_env(params.get("runtime_env", {}))
@@ -663,6 +673,7 @@ def resolve_run_spec(request: dict[str, Any]) -> RunSpec:
         runtime_env=runtime_env,
         shared_images_subdir=shared_images_subdir,
         image_load_mode=image_load_mode,
+        harbor_bin_on_pythonpath=harbor_bin_on_pythonpath,
     )
 
 
@@ -1276,6 +1287,17 @@ def parse_harbor_result(
             detail = "Harbor wrote no trial result"
         else:
             detail = "Harbor wrote no trial directory"
+        if return_code != 0:
+            detail += f" (Harbor exit code {return_code})"
+            # Harbor may fail before writing its own result. Surface the known
+            # errno without forwarding traceback locals or other raw log text.
+            if any(
+                line.startswith("PermissionError: [Errno 13] ")
+                for line in _read_tail_lines(spec.harbor_log_path)
+            ):
+                detail += ". Permission denied"
+        if spec.harbor_log_path.is_file():
+            detail += f". See {_relative(spec, spec.harbor_log_path)}"
     elif not _phase_finished(trial, "environment_setup") or not _dict(
         trial.get("agent_setup")
     ).get("started_at"):
@@ -1339,8 +1361,7 @@ def parse_harbor_result(
         fatal_errors = []
         warnings.extend(trial_errors)
     if return_code != 0 and status != "failed":
-        # Never a status input: Harbor exits 0 for failed trials and non-zero
-        # only for configuration problems, which R4 already covers.
+        # Keep the exit code as diagnostics. R4 already reports it above.
         warnings.append(f"harbor process exited with status {return_code}")
     if timed_out and status != "truncated":
         warnings.append(f"runner timeout after {spec.timeout_s}s")

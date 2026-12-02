@@ -29,6 +29,7 @@ from .resume_cleanup import (
     cleanup_resume_artifacts,
     select_generated_resume_environments,
 )
+from .sandbox_episode_runner import SandboxInputPreparer
 from .simulation_config import (
     build_manager_runtime_config,
     expand_rl_epoch,
@@ -338,8 +339,10 @@ class SimulationFlow:
         if self.data_manager is None:
             raise RuntimeError("data manager is not prepared")
 
+        input_storage = self.cfg.input_storage_config
         self.agent_start_client = AgentStartClient(
             timeout_s=self.cfg.agent_start_timeout_s + self.cfg.agent_start_timeout_grace_s,
+            sandbox_input_preparer=SandboxInputPreparer(input_storage) if input_storage else None,
         )
         self.gateway_client = GatewayClient(
             gateway_base_url=self.cfg.gateway_base_url,
