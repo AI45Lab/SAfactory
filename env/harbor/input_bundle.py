@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import fcntl
 import hashlib
 import json
 import math
@@ -29,7 +30,6 @@ from typing import Any, Callable
 
 
 MAX_PLAN_BYTES = 8 * 1024 * 1024
-MAX_LOCK_BYTES = 1024 * 1024
 MAX_PAYLOAD_MEMBERS = 100_000
 BLOCK_SIZE = 1024 * 1024
 
@@ -139,8 +139,8 @@ def _relative(value: Any, task_id: str) -> str:
             or value.startswith("/") or any(ord(c) < 32 or ord(c) == 127 for c in value)
             or any(p in {"", ".", ".."} for p in value.split("/"))):
         raise InputBundleError("invalid download destination")
-    if value != f"{task_id}/payload.tar" and not value.startswith(f"{task_id}/images/"):
-        raise InputBundleError("download destination is outside task dependencies")
+    if not value.startswith(f"{task_id}/"):
+        raise InputBundleError("download destination is outside task directory")
     return value
 
 
@@ -164,8 +164,7 @@ def _extract_payload(payload: Path, task_dir: Path, check_budget: Callable[[], f
                     raise InputBundleError("unsafe task payload member")
                 if not relative.parts and entry.isdir():
                     continue
-                if (not relative.parts or relative in members
-                        or (relative.parts[0] == "images" and not entry.isdir())):
+                if not relative.parts or relative in members:
                     raise InputBundleError("conflicting task payload member")
                 members.add(relative)
                 destination = task_dir / relative
@@ -202,14 +201,19 @@ def _extract_payload(payload: Path, task_dir: Path, check_budget: Callable[[], f
                 destination.symlink_to(entry.linkname)
             else:
                 source = (base / link).resolve(strict=True)
-                if not source.is_file():
+                if source == payload or not source.is_file():
                     raise InputBundleError("invalid task payload hard link")
                 destination.hardlink_to(source)
         for _, destination in links:
-            if not destination.resolve(strict=True).is_relative_to(task_dir):
+            resolved = destination.resolve(strict=True)
+            if not resolved.is_relative_to(task_dir):
                 raise InputBundleError("task payload link escapes task directory")
+            if resolved == payload:
+                raise InputBundleError("task payload link targets the temporary archive")
     except InputBundleError:
         raise
+    except (FileExistsError, NotADirectoryError, IsADirectoryError):
+        raise InputBundleError("conflicting task payload member") from None
     except (tarfile.TarError, EOFError, OSError, ValueError, RuntimeError):
         raise InputBundleError("invalid or unreadable task payload") from None
 
@@ -258,8 +262,8 @@ def download_bundle(
         deadline = started + timeout_s
         origin = _origin(plan.get("endpoint_url"), allow_http=allow_http)
         files = plan.get("files")
-        if not isinstance(files, list) or not files:
-            raise InputBundleError("empty download plan")
+        if not isinstance(files, list):
+            raise InputBundleError("invalid download object list")
         objects: dict[str, dict[str, Any]] = {}
         payload_relative = task_id + "/payload.tar"
         for item in files:
@@ -296,8 +300,6 @@ def download_bundle(
                 raise InputBundleError("object is not bound to a version or conditional GET")
             if item.get("sha256") is not None:
                 item["sha256"] = _digest(item["sha256"])
-        if payload_relative not in objects:
-            raise InputBundleError("download plan omits task payload")
         if any(str(parent) in objects for p in objects for parent in PurePosixPath(p).parents):
             raise InputBundleError("conflicting download destinations")
 
@@ -317,17 +319,6 @@ def download_bundle(
         destination = root / task_id
         if destination.exists() or destination.is_symlink():
             raise InputBundleError("task bundle destination already exists")
-        shared_root = root / "shared-images"
-        bin_root = root / "bin"
-        loader = bin_root / "load_image.py"
-        if (shared_root.is_symlink() or not shared_root.is_dir() or bin_root.is_symlink()
-                or not loader.resolve().is_relative_to(bin_root) or not loader.is_file()):
-            raise InputBundleError("shared Harbor inputs are missing or invalid")
-        try:
-            with loader.open("rb"), os.scandir(shared_root):
-                pass
-        except OSError:
-            raise InputBundleError("shared Harbor inputs are unreadable") from None
         staging = Path(tempfile.mkdtemp(prefix=".harbor-input-", dir=root))
         if staging.stat().st_gid != os.getegid():
             os.chown(staging, -1, os.getegid())
@@ -336,9 +327,6 @@ def download_bundle(
 
         def fetch(item: dict[str, Any], target: Path) -> int:
             target.parent.mkdir(parents=True, exist_ok=True)
-            fd, partial_name = tempfile.mkstemp(prefix=".download-", suffix=".part", dir=target.parent)
-            os.close(fd)
-            partial = Path(partial_name)
             digest = hashlib.sha256()
             size = 0
             try:
@@ -352,7 +340,7 @@ def download_bundle(
                         raise InputBundleError("downloaded object ETag mismatch")
                     if item.get("version_id") not in {None, "null"} and response.headers.get("x-amz-version-id") != item["version_id"]:
                         raise InputBundleError("downloaded object version mismatch")
-                    with partial.open("wb") as output:
+                    with target.open("xb") as output:
                         while True:
                             check_budget()
                             chunk = response.read1(BLOCK_SIZE)
@@ -370,8 +358,7 @@ def download_bundle(
                 if item.get("sha256") and digest.hexdigest() != item["sha256"]:
                     raise InputBundleError("downloaded object SHA-256 mismatch")
                 check_budget()
-                partial.chmod(0o660)
-                partial.replace(target)
+                target.chmod(0o660)
                 return size
             except InputBundleError:
                 raise
@@ -385,78 +372,55 @@ def download_bundle(
             except Exception:
                 raise InputBundleError("object download failed") from None
 
-        payload = staging / "payload.tar"
-        total = fetch(objects[payload_relative], payload)
-        _extract_payload(payload, task_dir, check_budget)
-        payload.unlink()
-
-        lock = task_dir / "image-lock.json"
-        if not lock.is_file():
-            raise InputBundleError("task payload omits the image lock")
-        with lock.open("rb") as stream:
-            lock_body = stream.read(MAX_LOCK_BYTES + 1)
-        if len(lock_body) > MAX_LOCK_BYTES:
-            raise InputBundleError("invalid image lock size")
-        lock_sha = hashlib.sha256(lock_body).hexdigest()
-        if plan.get("lock_sha256") is not None and lock_sha != _digest(plan["lock_sha256"]):
-            raise InputBundleError("image lock digest mismatch")
-        locked: dict[str, str | None] = {}
-        for row in parse_image_lock(lock_body, task_id):
-            relative = resolve_archive_path(task_id, row["archive"])
-            digest = _digest(row["sha256"]) if row.get("sha256") is not None else None
-            if digest and locked.get(relative) not in {None, digest}:
-                raise InputBundleError("conflicting locked image archive digest")
-            locked[relative] = digest or locked.get(relative)
-
-        profile = task_dir / profile_subdir
-        if (not all((profile / name).is_file() for name in ("task.toml", "instruction.md", "tests/test.sh"))
-                or not (profile / "environment").is_dir()):
-            raise InputBundleError("task payload omits required Harbor profile files")
-        selected = []
-        for relative, digest in locked.items():
-            check_budget()
-            if relative.startswith("shared-images/"):
-                archive = root / relative
-                if not archive.resolve().is_relative_to(shared_root) or not archive.is_file():
-                    raise InputBundleError("locked shared image archive is missing or invalid")
-                try:
-                    with archive.open("rb") as stream:
-                        if digest:
-                            checksum = hashlib.sha256()
-                            while chunk := stream.read(BLOCK_SIZE):
-                                check_budget()
-                                checksum.update(chunk)
-                            if checksum.hexdigest() != digest:
-                                raise InputBundleError("locked shared image archive SHA-256 mismatch")
-                except OSError:
-                    raise InputBundleError("locked shared image archive is unreadable") from None
-                continue
-            item = objects.get(relative)
-            if item is None or not relative.startswith(f"{task_id}/images/"):
-                raise InputBundleError("download plan omits a locked image archive")
-            if digest and item.get("sha256") not in {None, digest}:
-                raise InputBundleError("locked image archive digest conflict")
-            selected.append({**item, "sha256": digest or item.get("sha256")})
-
         with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
-            futures = [pool.submit(fetch, item, staging / item["relative_path"]) for item in selected]
+            futures = [pool.submit(fetch, item, staging / relative) for relative, item in objects.items()]
             try:
-                total += sum(f.result() for f in concurrent.futures.as_completed(futures))
+                total = sum(f.result() for f in concurrent.futures.as_completed(futures))
             except BaseException:
                 cancelled.set()
                 for future in futures:
                     future.cancel()
                 raise
+
+        if payload_relative in objects:
+            payload = task_dir / "payload.tar"
+            _extract_payload(payload, task_dir, check_budget)
+            payload.unlink()
+
+        lock = task_dir / "image-lock.json"
+        lock_sha = None
+        if not lock.is_symlink() and lock.is_file():
+            digest = hashlib.sha256()
+            with lock.open("rb") as stream:
+                while chunk := stream.read(BLOCK_SIZE):
+                    check_budget()
+                    digest.update(chunk)
+            lock_sha = digest.hexdigest()
+        if plan.get("lock_sha256") is not None and lock_sha != _digest(plan["lock_sha256"]):
+            raise InputBundleError("image lock digest mismatch")
         for directory, _, _ in os.walk(task_dir, followlinks=False):
             Path(directory).chmod(0o770)
-        check_budget()
-        if destination.exists() or destination.is_symlink():
-            raise InputBundleError("task bundle destination already exists")
-        task_dir.rename(destination)
-        return {"session_id": session_id, "attempt_id": attempt_id, "task_id": task_id,
-                "bundle_root": str(root), "lock_sha256": lock_sha,
-                "file_count": 1 + len(selected), "bytes": total,
-                "elapsed_s": round(time.monotonic() - started, 3)}
+        # rename() can replace an empty directory published by a competing attempt.
+        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            while True:
+                try:
+                    fcntl.flock(root_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    cancelled.wait(min(0.05, check_budget()))
+            check_budget()
+            if destination.exists() or destination.is_symlink():
+                raise InputBundleError("task bundle destination already exists")
+            task_dir.rename(destination)
+        finally:
+            os.close(root_fd)
+        receipt = {"session_id": session_id, "attempt_id": attempt_id, "task_id": task_id,
+                   "bundle_root": str(root), "file_count": len(objects), "bytes": total,
+                   "elapsed_s": round(time.monotonic() - started, 3)}
+        if lock_sha is not None:
+            receipt["lock_sha256"] = lock_sha
+        return receipt
     except InputBundleError:
         raise
     except Exception:

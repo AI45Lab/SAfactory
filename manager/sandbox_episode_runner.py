@@ -110,7 +110,7 @@ class SandboxInputPreparer:
         stage = "plan"
         try:
             async with asyncio.timeout_at(deadline), self._slots:
-                plan = await asyncio.to_thread(
+                plan, expected_count, expected_bytes = await asyncio.to_thread(
                     self._plan, profile, identity, profile_subdir,
                     time.monotonic() + max(0, deadline - loop.time()), cancelled,
                 )
@@ -154,16 +154,21 @@ class SandboxInputPreparer:
                 count, size = receipt.get("file_count"), receipt.get("bytes")
                 elapsed, digest = receipt.get("elapsed_s"), receipt.get("lock_sha256")
                 if (
-                    type(count) is not int or not 1 <= count <= _MAX_INPUT_OBJECTS
-                    or type(size) is not int or size < 0
+                    type(count) is not int or count != expected_count
+                    or type(size) is not int or size != expected_bytes
                     or type(elapsed) not in (float, int) or not math.isfinite(elapsed) or elapsed < 0
-                    or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                    or (digest is not None and (
+                        not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                    ))
                 ):
                     raise InputPreparationError(stage, "receipt_invalid")
-                return {
+                metrics = {
                     "attempt_id": attempt, "file_count": count, "bytes": size,
-                    "elapsed_s": elapsed, "lock_sha256": digest,
+                    "elapsed_s": elapsed,
                 }
+                if digest is not None:
+                    metrics["lock_sha256"] = digest
+                return metrics
         except (InputPreparationError, TimeoutError, asyncio.CancelledError) as exc:
             failure = exc
             raise
@@ -195,7 +200,7 @@ class SandboxInputPreparer:
     def _plan(
         profile: dict[str, Any], identity: dict[str, str], profile_subdir: str,
         deadline: float, cancelled: Event,
-    ) -> bytes:
+    ) -> tuple[bytes, int, int]:
         from boto3.session import Session
         from botocore.config import Config
         from botocore.exceptions import ClientError
@@ -217,7 +222,6 @@ class SandboxInputPreparer:
         bucket, endpoint = profile["bucket"], profile["endpoint_url"]
         task_id = identity["task_id"]
         prefix = f'{profile["prefix"]}/{task_id}/'
-        payload_key, images_prefix = prefix + "payload.tar", prefix + "images/"
         token = _planning_inputs.set(True)
         try:
             with closing(Session(region_name=profile["region_name"], **creds).client(
@@ -228,17 +232,15 @@ class SandboxInputPreparer:
                     retries={"mode": "standard", "total_max_attempts": 2},
                 ),
             )) as s3:
-                check_budget()
-                payload = s3.head_object(Bucket=bucket, Key=payload_key)
-                objects = [(payload_key, payload.get("ContentLength"), payload)]
+                objects = []
                 continuation: dict[str, str] = {}
                 while True:
                     check_budget()
-                    page = s3.list_objects_v2(Bucket=bucket, Prefix=images_prefix, **continuation)
+                    page = s3.list_objects_v2(Bucket=bucket, Prefix=prefix, **continuation)
                     for obj in page.get("Contents", []):
                         key = obj["Key"]
-                        if key.startswith(images_prefix) and not key.endswith("/"):
-                            objects.append((key, obj.get("Size"), obj))
+                        if key.startswith(prefix) and not key.endswith("/"):
+                            objects.append(obj)
                             if len(objects) > _MAX_INPUT_OBJECTS:
                                 raise InputPreparationError("plan", "too_many_s3_objects")
                     if not page.get("IsTruncated"):
@@ -251,8 +253,9 @@ class SandboxInputPreparer:
                 ttl = profile["url_ttl_s"]
                 expires_at = time.time() + ttl
                 files = []
-                for key, size, info in objects:
+                for info in objects:
                     check_budget()
+                    key, size = info["Key"], info.get("Size")
                     relative = key[len(prefix):]
                     if (
                         any(part in {"", ".", ".."} for part in relative.split("/"))
@@ -283,7 +286,7 @@ class SandboxInputPreparer:
                 }, separators=(",", ":")).encode("utf-8")
                 if len(body) > MAX_PLAN_BYTES:
                     raise InputPreparationError("plan", "s3_plan_too_large")
-                return body
+                return body, len(files), sum(item["size"] for item in files)
         except ClientError as exc:
             code = exc.response.get("Error", {}).get("Code", "")
             if code in {"404", "NotFound", "NoSuchKey"}:
