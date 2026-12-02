@@ -138,38 +138,24 @@ class GatewayStorage:
             steps: list[dict[str, Any]] = []
             with trace.span("session_context.prepare", operation="in_memory"):
                 for binding, record in batch:
-                    stored_messages: Any = _trajectory_messages(record)
                     stored_response: Any = record.response
                     metadata = self._metadata(record)
                     provider_meta: dict[str, Any] | None = None
-                    if self.cfg.storage_type == "cloud":
-                        request_payload = _json_loads(record.request)
-                        if record.endpoint == "messages":
-                            response_payload = _json_loads(record.response)
-                            provider_meta = {
-                                "provider": "anthropic",
-                                "request": (
-                                    request_payload
-                                    if request_payload is not None
-                                    else record.request
-                                ),
-                                "response": (
-                                    response_payload
-                                    if response_payload is not None
-                                    else record.response
-                                ),
-                            }
-                        elif record.endpoint == "chat/completions":
-                            stored_messages = _openai_request_messages(
-                                request_payload,
-                                fallback=record.messages,
-                            )
-                            stored_response = _chat_completion_output(record.response)
-                        elif record.endpoint == "responses":
-                            stored_messages = _responses_request_input(request_payload)
-                            stored_response = _responses_output(record.response)
+                    cloud = self.cfg.storage_type == "cloud"
+                    if cloud and record.endpoint == "messages":
+                        stored_messages, stored_response, provider_meta = _cloud_anthropic_payloads(record)
+                    elif cloud and record.endpoint == "chat/completions":
+                        stored_messages = _openai_request_messages(
+                            _json_loads(record.request), fallback=record.messages,
+                        )
+                        stored_response = _chat_completion_output(record.response)
+                    elif cloud and record.endpoint == "responses":
+                        stored_messages = _responses_request_input(_json_loads(record.request))
+                        stored_response = _responses_output(record.response)
                     else:
-                        metadata["weight_version"] = _response_weight_version(record.response)
+                        stored_messages = _trajectory_messages(record)
+                        if not cloud:
+                            metadata["weight_version"] = _response_weight_version(record.response)
                     steps.append(build_gateway_step_row(
                         binding=binding,
                         record=record,
@@ -263,6 +249,56 @@ def _trajectory_messages(record: GatewayTelemetryRecord) -> list[dict[str, Any]]
                 exc,
             )
     return [dict(message) for message in record.messages]
+
+
+def _cloud_anthropic_payloads(
+    record: GatewayTelemetryRecord,
+) -> tuple[list[dict[str, Any]] | None, dict[str, Any] | None, dict[str, Any]]:
+    request = _json_loads(record.request)
+    response = _json_loads(record.response)
+    provider_meta = {
+        "provider": "anthropic",
+        "request": request if request is not None else record.request,
+        "response": response if response is not None else record.response,
+    }
+    errors = {}
+    try:
+        if not isinstance(request, dict) or "messages" not in request:
+            raise AnthropicMessageConversionError("missing Anthropic request.messages")
+        messages = normalize_anthropic_request(request)
+    except (AnthropicMessageConversionError, TypeError) as exc:
+        messages = None
+        errors["request"] = str(exc)
+
+    try:
+        if not 200 <= record.status_code < 300 or record.error_type or record.error_text:
+            raise AnthropicMessageConversionError("inference request failed")
+        output = _anthropic_chat_output(response, is_stream=record.is_stream)
+    except AnthropicMessageConversionError as exc:
+        output = None
+        errors["response"] = str(exc)
+
+    if errors:
+        provider_meta["normalization_errors"] = errors
+    return messages, output, provider_meta
+
+
+def _anthropic_chat_output(response: Any, *, is_stream: bool) -> dict[str, Any]:
+    if (
+        not isinstance(response, dict)
+        or response.get("type") != "message"
+        or response.get("role") != "assistant"
+    ):
+        raise AnthropicMessageConversionError("expected an Anthropic assistant Message")
+    if response.get("error") or (is_stream and not response.get("stop_reason")):
+        raise AnthropicMessageConversionError("incomplete Anthropic response")
+    if response.get("content") == []:
+        return {"role": "assistant", "content": ""}
+    # Use the same projection as when the client sends this turn back as history.
+    messages = normalize_anthropic_request({"messages": [response]})
+    if len(messages) != 1:
+        raise AnthropicMessageConversionError("response has no representable assistant message")
+    return messages[0]
 
 
 def _openai_request_messages(
