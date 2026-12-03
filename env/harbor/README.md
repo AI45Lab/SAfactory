@@ -86,7 +86,7 @@ flatten 都由脚本处理）。runner 只把它们接到本 episode 的 dockerd
 | `image_load_mode` | `legacy`（默认，两个 loader）或 `task`（只调用 `bin/load_image.py`），见 §3 |
 | `runtime_env` | 透传给 Harbor 进程的公开环境变量；禁止覆盖模型凭据、`PATH`/`HOME`/`BASH_ENV`/`ENV`，以及 `DOCKER_`/`SAFACTORY_`/`LD_`/`PYTHON` 前缀；`HARBOR_*` 允许 |
 | `harbor_template` | Harbor job 模板的绝对路径；缺省时按 `SAFACTORY_HARBOR_TEMPLATE` → `runner.py` 同级 `templates/harbor_template.yaml` → `/opt/safactory-harbor/templates/harbor_template.yaml` 查找 |
-| `use_opencode_offline` | 为真且未设置 `harbor_template` 时，使用 `runner.py` 同级的 `templates/harbor_config.opencode-offline.yaml`，见 [docs/OPENCODE_OFFLINE.md](docs/OPENCODE_OFFLINE.md) |
+| `use_opencode_offline` | 为真且未设置 `harbor_template` 时，使用 `runner.py` 同级的 `templates/harbor_config.opencode-offline.yaml`，见 [OPENCODE_OFFLINE.md](OPENCODE_OFFLINE.md) |
 | `reward_key` | verifier reward 字段名，默认 `reward` |
 | `timeout_s` | runner 等待 `harbor run` 的时限，默认 900，必须为正 |
 
@@ -277,15 +277,20 @@ environment:
   `result` 字段与 `message.model="<synthetic>"` 的 assistant 记录，按
   `API Error:` 归类为 `model_unavailable` / `connection` / `rate_limit` /
   `session_closed` / `quota` / `server_error` / `other`，仅用于统计。
-- **codex**：`turn.completed` → `completed`；`turn.failed` / `error` →
-  `api_error`（如 `exceeded retry limit, last status: 429` 归为 `rate_limit`）。
+- **codex**：`turn.completed` → `completed`；`turn.failed` → `api_error`；`error` 记录中
+  `message` 以 `Reconnecting... <n>/<max>` 开头的只是重连通知（codex 随后退避重发请求，不结束
+  turn），不计为 `api_error`，之后出现任何其他记录即视为已恢复；其余 `error` → `api_error`
+  （如 `exceeded retry limit, last status: 429` 归为 `rate_limit`）。窗口最后一条记录是重连
+  通知时置 `retrying_at_end`，只用于统计。
 - **opencode**：`opencode run --format=json` 的事件流，按顺序回放窗口内的事件，最后一个
   给出结论的事件生效。`step_finish` 的 `part.reason=stop` → `completed`；其他取值记
   `other:<值>`（`tool-calls` 表示这一轮以工具调用结束、后面还有下一轮，不是终态）；
-  `step_start` 之后没有 `step_finish` 记 `unknown`；`error` 事件 → `api_error`，错误文本取
-  `error.data.message`，`statusCode` 记入 `api_error_status`。`error` 事件可能带回整个请求体
-  （如 base64 图片）而单行超过 64 KiB，此时窗口内没有完整行，改读最后一行的开头 8 KiB
-  识别事件类型和错误文本。
+  `step_start` 之后没有 `step_finish` 记 `unknown`；`error` 事件（此前没有以 `stop` 结束）→
+  `api_error`，错误文本取 `error.data.message`，`statusCode` 记入 `api_error_status`。
+  `error` 事件可能带回整个请求体（如 base64 图片）而单行超过 64 KiB，此时窗口内没有完整行，
+  只读最后一行的开头 8 KiB：能识别事件类型（`{"type":"error"`），但 `message` 的闭合引号与
+  `statusCode` 通常在读取范围之外，`api_error_text` / `api_error_kind` / `api_error_status`
+  可能为空；这只影响统计细分，`reason=api_error` 的判定与状态不变。
 - 没有解析器的 agent 记 `reason=unknown, parser=null`，日志存在时仍填 `source`，作为 agent
   阶段已开始的证据（R2/R3）；状态按 R10b/R10c 由异常阶段决定。解析器内部任何异常都捕获为
   `unknown` 并记入 `harbor_warnings`，不影响 episode 正常写出。

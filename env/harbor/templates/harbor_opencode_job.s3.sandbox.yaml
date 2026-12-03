@@ -1,0 +1,89 @@
+
+# runner.py 每个 episode 填三个占位符：{{task_path}}、{{job_name}}、{{gateway_url}}。
+# jobs_dir 是相对路径，Harbor 需在 config 的上一级目录运行（runner 已处理）。
+job_name: {{job_name}}
+jobs_dir: harbor/jobs
+n_attempts: 1
+n_concurrent_trials: 1
+quiet: true
+
+# --- 与交付相关的段：换数据集时按交付自带的 bin/harbor_config.yaml 调整 ---
+# 本交付 task.toml 未声明 build_timeout_sec，Harbor 默认 600 s，用倍数恢复到 1800 s。
+environment_build_timeout_multiplier: 3.0
+
+# 自定义 pass-to-fail verifier，位于 <bundle_root>/bin，经
+# env_params.harbor_bin_on_pythonpath 加入 PYTHONPATH。两个阶段合计约 60 分钟。
+verifier:
+  import_path: "pass2fail_verifier:Pass2FailVerifier"
+  override_timeout_sec: 3600
+
+environment:
+  type: docker
+  delete: true
+  mounts:
+    # S3 模式下 Sandbox 只有 bin、shared-images、results 三个 AFS 挂载，
+    # agent binary 只能来自 <bundle_root>/bin。
+    # read_only 只能省略或为 true，否则 Harbor 会对文件 target 执行 mkdir -p。
+    - type: bind
+      source: /work/safactory/harbor-bundle/bin/opencode
+      target: /opt/opencode/opencode
+      read_only: true
+
+agents:
+  - name: opencode
+    # provider id 不能是 "openai"：OpenCode 1.19.5 对 providerID==openai 固定走
+    # Responses API，Gateway 对多轮 /responses 历史返回 400。自定义 id 配
+    # @ai-sdk/openai-compatible 走 /chat/completions。
+    model_name: pjlab/DeepSeek-V4.1-Flash
+    # agent 阶段上限 4 小时，覆盖 task.toml 的 agent 超时。
+    override_timeout_sec: 14400
+    kwargs:
+      reasoning_effort: high
+      # 使用挂载的 binary，不从 npm 安装；version 与 binary 不一致时 setup 失败。
+      container_binary_path: /opt/opencode/opencode
+      version: "1.19.5"
+      # OpenCode 的轮数、上下文窗口、压缩没有命令行参数，都是 opencode.json 的键。
+      # Harbor 把这个对象深度合并进 ~/.config/opencode/opencode.json，并补上
+      # provider 的 baseURL。
+      opencode_config:
+        # Harbor 设了 OPENCODE_FAKE_VCS=git 而 /workspace 没有 .git，每步 snapshot
+        # 会触发 EPIPE，使 opencode 在正常结束后以退出码 1 退出。
+        snapshot: false
+        agent:
+          build:
+            steps: 200
+        provider:
+          pjlab:
+            name: pjlab
+            npm: "@ai-sdk/openai-compatible"
+            options:
+              # Harbor 从 OPENAI_BASE_URL 注入 baseURL；自定义 provider 不注入 apiKey，在这里设置。
+              apiKey: "{env:OPENAI_API_KEY}"
+            models:
+              "DeepSeek-V4.1-Flash":
+                variants:
+                  low: {reasoningEffort: low}
+                  medium: {reasoningEffort: medium}
+                  high: {reasoningEffort: high}
+                  max: {reasoningEffort: max}
+                limit:
+                  context: 524288
+                  # OpenCode 1.19.5 只有写了 limit.input 才使用 compaction.reserved：
+                  # 触发点 = input - reserved = 492288 - 82688 = 409600（400K）。
+                  # 不写 input 时触发点是 context - output，reserved 不生效。
+                  input: 492288
+                  output: 32000
+        compaction:
+          reserved: 82688
+    env:
+      OPENAI_BASE_URL: {{gateway_url}}
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-EMPTY}"
+      HTTP_PROXY: ""
+      HTTPS_PROXY: ""
+      http_proxy: ""
+      https_proxy: ""
+      NO_PROXY: "127.0.0.1,localhost,10.0.0.0/8,100.96.0.0/12,.pjh-service.org.cn"
+      no_proxy: "127.0.0.1,localhost,10.0.0.0/8,100.96.0.0/12,.pjh-service.org.cn"
+
+tasks:
+  - path: {{task_path}}
