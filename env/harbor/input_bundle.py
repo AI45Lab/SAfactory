@@ -29,6 +29,15 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 
+# Exact filenames to unpack in the task root, in order. Both payload spellings are supported.
+TASK_ARCHIVE_NAMES = (
+    "paylaod.tar",
+    "paylaod.tar.gz",
+    "payload.tar",
+    "payload.tar.gz",
+    "harbor-runtime-profile.tar",
+    "harbor-runtime-profile.tar.gz",
+)
 MAX_PLAN_BYTES = 8 * 1024 * 1024
 MAX_PAYLOAD_MEMBERS = 100_000
 BLOCK_SIZE = 1024 * 1024
@@ -149,44 +158,55 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise InputBundleError("object download redirect refused")
 
 
-def _extract_payload(payload: Path, task_dir: Path, check_budget: Callable[[], float]) -> None:
+def _extract_payload(
+    payload: Path, task_dir: Path, check_budget: Callable[[], float],
+) -> list[tuple[tarfile.TarInfo, Path]]:
     free_bytes = shutil.disk_usage(task_dir).free
     members: set[PurePosixPath] = set()
     links: list[tuple[tarfile.TarInfo, Path]] = []
+    with tarfile.open(payload, "r:*") as archive:
+        for index, entry in enumerate(archive, start=1):
+            check_budget()
+            relative = PurePosixPath(entry.name)
+            if (index > MAX_PAYLOAD_MEMBERS or relative.is_absolute() or ".." in relative.parts
+                    or any(c in entry.name for c in "\\:")
+                    or any(ord(c) < 32 or ord(c) == 127 for c in entry.name)):
+                raise InputBundleError("unsafe task payload member")
+            if not relative.parts and entry.isdir():
+                continue
+            if not relative.parts or relative in members:
+                raise InputBundleError("conflicting task payload member")
+            members.add(relative)
+            destination = task_dir / relative
+            if entry.isdir():
+                destination.mkdir(parents=True, exist_ok=True, mode=0o770)
+            elif entry.isreg():
+                free_bytes -= entry.size
+                if entry.size < 0 or free_bytes < 0:
+                    raise InputBundleError("task payload exceeds available local space")
+                destination.parent.mkdir(parents=True, exist_ok=True, mode=0o770)
+                source = archive.extractfile(entry)
+                assert source is not None
+                with source, destination.open("xb") as target:
+                    while chunk := source.read(BLOCK_SIZE):
+                        check_budget()
+                        target.write(chunk)
+                destination.chmod(0o770 if entry.mode & 0o111 else 0o660)
+            elif entry.issym() or entry.islnk():
+                destination.parent.mkdir(parents=True, exist_ok=True, mode=0o770)
+                links.append((entry, destination))
+            else:
+                raise InputBundleError("unsupported task payload member")
+    return links
+
+
+def _extract_task_archives(
+    archives: list[Path], task_dir: Path, check_budget: Callable[[], float],
+) -> None:
     try:
-        with tarfile.open(payload, "r:*") as archive:
-            for index, entry in enumerate(archive, start=1):
-                check_budget()
-                relative = PurePosixPath(entry.name)
-                if (index > MAX_PAYLOAD_MEMBERS or relative.is_absolute() or ".." in relative.parts
-                        or any(c in entry.name for c in "\\:")
-                        or any(ord(c) < 32 or ord(c) == 127 for c in entry.name)):
-                    raise InputBundleError("unsafe task payload member")
-                if not relative.parts and entry.isdir():
-                    continue
-                if not relative.parts or relative in members:
-                    raise InputBundleError("conflicting task payload member")
-                members.add(relative)
-                destination = task_dir / relative
-                if entry.isdir():
-                    destination.mkdir(parents=True, exist_ok=True, mode=0o770)
-                elif entry.isreg():
-                    free_bytes -= entry.size
-                    if entry.size < 0 or free_bytes < 0:
-                        raise InputBundleError("task payload exceeds available local space")
-                    destination.parent.mkdir(parents=True, exist_ok=True, mode=0o770)
-                    source = archive.extractfile(entry)
-                    assert source is not None
-                    with source, destination.open("xb") as target:
-                        while chunk := source.read(BLOCK_SIZE):
-                            check_budget()
-                            target.write(chunk)
-                    destination.chmod(0o770 if entry.mode & 0o111 else 0o660)
-                elif entry.issym() or entry.islnk():
-                    destination.parent.mkdir(parents=True, exist_ok=True, mode=0o770)
-                    links.append((entry, destination))
-                else:
-                    raise InputBundleError("unsupported task payload member")
+        links = []
+        for payload in archives:
+            links.extend(_extract_payload(payload, task_dir, check_budget))
 
         # Create links last so an archive member can never write through one.
         for entry, destination in links:
@@ -201,15 +221,17 @@ def _extract_payload(payload: Path, task_dir: Path, check_budget: Callable[[], f
                 destination.symlink_to(entry.linkname)
             else:
                 source = (base / link).resolve(strict=True)
-                if source == payload or not source.is_file():
+                if source in archives or not source.is_file():
                     raise InputBundleError("invalid task payload hard link")
                 destination.hardlink_to(source)
         for _, destination in links:
             resolved = destination.resolve(strict=True)
             if not resolved.is_relative_to(task_dir):
                 raise InputBundleError("task payload link escapes task directory")
-            if resolved == payload:
+            if resolved in archives:
                 raise InputBundleError("task payload link targets the temporary archive")
+        for payload in archives:
+            payload.unlink()
     except InputBundleError:
         raise
     except (FileExistsError, NotADirectoryError, IsADirectoryError):
@@ -265,7 +287,6 @@ def download_bundle(
         if not isinstance(files, list):
             raise InputBundleError("invalid download object list")
         objects: dict[str, dict[str, Any]] = {}
-        payload_relative = task_id + "/payload.tar"
         for item in files:
             if not isinstance(item, dict):
                 raise InputBundleError("invalid download object")
@@ -382,10 +403,10 @@ def download_bundle(
                     future.cancel()
                 raise
 
-        if payload_relative in objects:
-            payload = task_dir / "payload.tar"
-            _extract_payload(payload, task_dir, check_budget)
-            payload.unlink()
+        archives = [
+            task_dir / name for name in TASK_ARCHIVE_NAMES if f"{task_id}/{name}" in objects
+        ]
+        _extract_task_archives(archives, task_dir, check_budget)
 
         lock = task_dir / "image-lock.json"
         lock_sha = None
