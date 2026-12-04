@@ -1,0 +1,69 @@
+# Harbor start config 标准模板 -- Sandbox 模式，任务数据来自 S3
+# 控制面、Gateway 地址、网络策略、S3 profile 在 --sandbox-config 的全局配置里；
+# 本文件的 sandbox 段不能写 network（launcher 会拒绝）。
+agent_name: harbor
+
+container:
+  workdir: /work
+  runner_entrypoint:
+    # 每个实例复制到 /work/safactory/instances/<sandbox-id>/runner.py。
+    source: ./runner.py
+    target: /work/safactory/runner.py
+    command: /opt/harbor-env/bin/python /work/safactory/runner.py
+  # Harbor 的 reward 从结果文件读取，不能用 exit_code。
+  result_mode: json
+  env:
+    HARBOR_TELEMETRY: "0"
+    PYTHONDONTWRITEBYTECODE: "1"
+    PYTHONUNBUFFERED: "1"
+    # runner 在 Sandbox 内启动 dockerd，verifier 也通过这个 socket 调 docker。
+    SAFACTORY_DOCKER_MODE: sandbox
+    DOCKER_HOST: unix:///var/run/docker.sock
+    NO_PROXY: 127.0.0.1,localhost,10.0.0.0/8,100.96.0.0/12,172.16.0.0/12,192.168.0.0/16,.pjlab.org.cn,.pjh-service.org.cn
+    no_proxy: 127.0.0.1,localhost,10.0.0.0/8,100.96.0.0/12,172.16.0.0/12,192.168.0.0/16,.pjlab.org.cn,.pjh-service.org.cn
+    # 不在这里写 PYTHONPATH 和 SAFACTORY_HARBOR_TEMPLATE：
+    # 前者由 env_params.harbor_bin_on_pythonpath 处理，后者由 env_params.harbor_template 指定。
+
+sandbox:
+  # 启动时由 launcher 写入每个实例（base64 经命令行传入，只适合小文件）。
+  embedded_files:
+    # S3 下载脚本。target 是 launcher 写死的调用路径，不能改。
+    - source: ./input_bundle.py
+      target: /opt/safactory-harbor/input_bundle.py
+    # Harbor job 模板。target 与 env_params.harbor_template 一致。
+    - source: ./templates/harbor_claudecode_job.s3.sandbox.yaml
+      target: /opt/safactory-harbor/templates/harbor_claudecode_job.s3.sandbox.yaml
+  command_port: 44772
+  idle_entrypoint:
+    - tail
+    - -f
+    - /dev/null
+  # 按数据集调整。
+  resource:
+    cpu: "8"
+    memory: 32Gi
+  extensions:
+    project: ailab-evobox
+    # Docker-in-Sandbox 必需。
+    runtimeClassName: sysbox-runc
+  # >= launcher --agent-start-timeout-s + grace（22800 + 120）。
+  command_timeout_s: 23100
+  # lifecycle_minutes * 60 >= command_timeout_s + 600（23700 s = 395 min）；上限 1440。
+  lifecycle_minutes: 400
+  cleanup_on_finish: true
+
+  # 因为不能再挂其他目录，agent binary 必须放在 bin 这个 subPath 下
+  # （见 job 模板 environment.mounts）。
+  volumes:
+    - name: project-default-afs
+      subPath: harbor_delivery/bin
+      mountPath: /work/safactory/harbor-bundle/bin
+      readOnly: true
+    - name: project-default-afs
+      subPath: harbor_delivery/shared-images
+      mountPath: /work/safactory/harbor-bundle/shared-images
+      readOnly: true
+    - name: project-default-afs
+      subPath: results
+      mountPath: /sandbox-data/results
+      readOnly: false

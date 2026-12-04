@@ -1,0 +1,58 @@
+# Harbor agent config 标准模板 -- Sandbox 模式，任务数据来自 S3
+
+# 换数据集时改 4 处：dataset、bundle_source.profile、start config 的两个 volumes subPath、
+# job 模板里与交付相关的段（verifier、build 超时倍数）。
+#
+# 超时关系（由内到外，改 agent 超时要整列重算）：
+#   build    600 s 默认 x environment_build_timeout_multiplier 3.0   1800
+#   job 模板 agents[].override_timeout_sec                           14400
+#   job 模板 verifier.override_timeout_sec                            3600
+#   env_params.timeout_s = 1800 + 14400 + 3600 + 600                 20400
+#   launcher --agent-start-timeout-s = timeout_s + 2400              22800（另加 grace 120）
+#     其中包含 S3 输入准备，上限为全局 input_storage.prepare_timeout_s
+#   start config sandbox.command_timeout_s                           23100
+#   start config sandbox.lifecycle_minutes                           400（>= 23100 + 600 s）
+environments:
+  - env_name: harbor
+    env_image: registry.h.pjlab.org.cn/ailab-evobox-evobox_cpu/benches:safactory-harbor-runtime-v0.25.0-opencode-mount
+    # 每条 dataset 记录运行的次数。
+    env_num: 1
+    dataset: ./datasets/cvefactory_v2_s3_smoke2.jsonl
+    dataset_load_mode: eager
+
+    env_params:
+      task_family: harbor
+
+      # --- 任务数据来源 ------------------------------------------------------
+      # 只允许 type 和 profile 两个键。profile 是 --sandbox-config 里
+      # input_storage.s3_profiles 下的名字；launcher 按
+      # <profile.prefix>/<task_id>/ 列出对象并生成预签名 URL，Sandbox 内的
+      # input_bundle.py 下载到 <bundle_root>/<task_id>/，payload.tar 自动解包。
+      # 凭据只在 launcher 侧，从 profile 指定的环境变量读取。
+      bundle_source:
+        type: s3
+        profile: web-exploit-v2
+
+      # S3 模式下的本地落点：必须是 /work 下的子目录（不能是 /work 本身）。
+      # 与 start config 中两个只读 volume 的 mountPath 前缀保持一致。
+      bundle_root: /work/safactory/harbor-bundle
+
+      # S3 模式的固定取值，launcher 会校验：
+      #   image_load_mode 只能是 task（只运行 bin/load_image.py --task）
+      #   shared_images_subdir 只能是 shared-images（runner 默认值是 _runtime，必须显式写）
+      image_load_mode: task
+      shared_images_subdir: shared-images
+      profile_subdir: harbor-runtime-profile
+
+      # 本交付的 verifier 是 <bundle_root>/bin 下的自定义模块
+      # （job 模板 verifier.import_path）。置 true 后 runner 只给 harbor 进程设
+      # PYTHONPATH=<bundle_root>/bin，不需要在 start config 的 env 里写 PYTHONPATH。
+      # 使用 Harbor 内置 verifier 的数据集删掉这一行。
+      harbor_bin_on_pythonpath: true
+
+      # 与 start config 的 embedded_files target 一致。
+      harbor_template: /opt/safactory-harbor/templates/harbor_opencode_job.s3.sandbox.yaml
+
+      reward_source: runner
+      reward_key: reward
+      timeout_s: 20400

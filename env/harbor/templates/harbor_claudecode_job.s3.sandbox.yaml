@@ -1,0 +1,77 @@
+# runner.py 每个 episode 填三个占位符：{{task_path}}、{{job_name}}、{{gateway_url}}。
+# jobs_dir 是相对路径，Harbor 需在 config 的上一级目录运行（runner 已处理）。
+job_name: {{job_name}}
+jobs_dir: harbor/jobs
+n_attempts: 1
+n_concurrent_trials: 1
+quiet: true
+
+# --- 与交付相关的段：换数据集时按交付自带的 bin/harbor_config.yaml 调整 ---
+# 本交付 task.toml 未声明 build_timeout_sec，Harbor 默认 600 s，用倍数恢复到 1800 s。
+environment_build_timeout_multiplier: 3.0
+
+# 自定义 pass-to-fail verifier，位于 <bundle_root>/bin，经
+# env_params.harbor_bin_on_pythonpath 加入 PYTHONPATH。两个阶段合计约 60 分钟。
+verifier:
+  import_path: "pass2fail_verifier:Pass2FailVerifier"
+  override_timeout_sec: 3600
+
+environment:
+  type: docker
+  delete: true
+  mounts:
+    # S3 模式下 Sandbox 只有 bin、shared-images、results 三个 AFS 挂载，
+    # agent binary 只能来自 <bundle_root>/bin。
+    # read_only 只能省略或为 true，否则 Harbor 会对文件 target 执行 mkdir -p。
+    - type: bind
+      source: /work/safactory/harbor-bundle/bin/claude
+      target: /usr/local/bin/claude
+      read_only: true
+
+agents:
+  - name: claude-code
+    model_name: DeepSeek-V4.1-Flash
+    # agent 阶段上限 4 小时，覆盖 task.toml 的 agent 超时。
+    override_timeout_sec: 14400
+    kwargs:
+      reasoning_effort: high
+      # 必须等于所挂载 binary 的 `claude --version`，否则 Harbor 会联网安装该版本，
+      # Sandbox 无公网时 setup 失败。
+      version: "2.1.287"
+    env:
+      ANTHROPIC_BASE_URL: {{gateway_url}}
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-EMPTY}"
+      # 清空代理
+      HTTP_PROXY: ""
+      HTTPS_PROXY: ""
+      http_proxy: ""
+      https_proxy: ""
+      NO_PROXY: "127.0.0.1,localhost,10.0.0.0/8,100.96.0.0/12,.pjh-service.org.cn"
+      no_proxy: "127.0.0.1,localhost,10.0.0.0/8,100.96.0.0/12,.pjh-service.org.cn"
+      API_TIMEOUT_MS: "200000000"
+      CLAUDE_CODE_ATTRIBUTION_HEADER: "0"
+      CLAUDE_CODE_MODEL_CAPABILITIES: "-mid_conv_system"
+      CLAUDE_CODE_TODO_REMINDER_MODE: "off"
+      CLAUDE_CODE_TOTAL_TOKENS_REMINDER: "off"
+      # 上下文：对非 claude-* 模型，从 CLAUDE_CODE_MAX_CONTEXT_TOKENS 取窗口
+      # （未设为 200000）。压缩窗口 = min(MAX_CONTEXT_TOKENS, AUTO_COMPACT_WINDOW)，
+      # 自动压缩触发点 = 窗口 - min(max_output, 20000) - 13000
+      # = 442600 - 33000 = 409600（400K）。
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: "512000"
+      CLAUDE_CODE_AUTO_COMPACT_WINDOW: "442600"
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+      CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT: "1"
+      CLAUDE_CODE_EAGER_FLUSH: "1"
+      CLAUDE_CODE_MAX_OUTPUT_TOKENS: "128000"
+      CLAUDE_CODE_MAX_TURNS: "200"
+      CLAUDE_ENABLE_STREAM_WATCHDOG: "0"
+      CLAUDE_STREAM_IDLE_TIMEOUT_MS: "200000000"
+      DISABLE_AUTOUPDATER: "1"
+      IS_SANDBOX: "1"
+      MAX_THINKING_TOKENS: "127998"
+      PIP_EXTRA_INDEX_URL: "http://pypi.i.h.pjlab.org.cn/brain/dev/+simple"
+      PIP_INDEX_URL: "http://mirrors.i.h.pjlab.org.cn/pypi/simple/"
+      PIP_TRUSTED_HOST: "mirrors.i.h.pjlab.org.cn pypi.i.h.pjlab.org.cn"
+
+tasks:
+  - path: {{task_path}}

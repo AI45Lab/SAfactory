@@ -1,0 +1,56 @@
+agent_name: harbor
+
+container:
+  workdir: /work
+  runner_entrypoint:
+    source: ./runner.py
+    target: /tmp/safactory-harbor/runner.py
+    command: "/opt/harbor-env/bin/python /tmp/safactory-harbor/runner.py"
+
+  env:
+    HARBOR_TELEMETRY: "0"
+    PYTHONDONTWRITEBYTECODE: "1"
+    PYTHONUNBUFFERED: "1"
+    DOCKER_SOCKET: /tmp/safactory-harbor/docker.sock
+    NO_PROXY: 127.0.0.1,localhost,10.0.0.0/8,100.96.0.0/12,172.16.0.0/12,192.168.0.0/16,.pjlab.org.cn,.pjlab.local,.pjh-service.org.cn
+    no_proxy: 127.0.0.1,localhost,10.0.0.0/8,100.96.0.0/12,172.16.0.0/12,192.168.0.0/16,.pjlab.org.cn,.pjlab.local,.pjh-service.org.cn
+    # Harbor job 模板（agent/model/env/mounts/超时）。runner 把它渲染成
+    # 本次 episode 的 harbor-config.yaml 后执行 `harbor run -c ... --yes`。
+    SAFACTORY_HARBOR_TEMPLATE: "/opt/safactory-harbor/templates/harbor_config.claude-code-2.1.207-glm-5.2.yaml"
+
+
+rjob:
+  charged_group: evobox_gpu
+  private_machine: Group
+  name_prefix: harbor-arvo
+  
+  image_pull_policy: Always
+  no_packaging: true
+  privileged: true
+  cleanup_on_finish: true
+  cleanup_on_failure: true
+  keep_failed_jobs: false
+  poll_interval_s: 5
+  termination_grace_period_seconds: 120
+
+  resources:
+    cpu: 4
+    gpu: 0
+    memory_in_mb: 16384
+    custom_resources:
+      - brainpp.cn/fuse=1
+
+  embedded_files:
+    # runner.py 由 runner_entrypoint 自动注入；模板不在其列，需显式声明。
+    - source: ./templates/harbor_config.claude-code-2.1.207-glm-5.2.yaml
+      target: /opt/safactory-harbor/templates/harbor_config.claude-code-2.1.207-glm-5.2.yaml
+
+  # The bundle is a symlink farm: task dirs, bin/, and shared-images/ link into
+  # several sibling batches, so every symlink-target root must be mounted at its
+  # real absolute path (so absolute symlinks resolve inside the RJob).
+  mount_config:
+    - "gpfs://gpfs2/trustcyberdata/public/agent_bundles:/mnt/shared-storage-gpfs2/trustcyberdata/public/agent_bundles"
+    - "gpfs://gpfs2/trustcyberdata/private/CVEDockerGen/wuxuansheng:/mnt/shared-storage-gpfs2/trustcyberdata/private/CVEDockerGen/wuxuansheng"
+    - "gpfs://gpfs2/trustcyberdata/private/wuyida/GhAdvDB:/mnt/shared-storage-gpfs2/trustcyberdata/private/wuyida/GhAdvDB"
+    - "gpfs://gpfs2/trustcyberdata/public/forTrain/forRL:/mnt/shared-storage-gpfs2/trustcyberdata/public/forTrain/forRL"
+    - "gpfs://gpfs1/limeilin/Projects/worktrees/safactory/safactory-harbor-v2/results:/app/results"
