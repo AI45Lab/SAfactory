@@ -50,6 +50,9 @@ agents:
       no_proxy: "127.0.0.1,localhost,10.0.0.0/8,100.96.0.0/12,.pjh-service.org.cn"
       API_TIMEOUT_MS: "200000000"
       CLAUDE_CODE_ATTRIBUTION_HEADER: "0"
+      CLAUDE_CODE_MODEL_CAPABILITIES: "-mid_conv_system"
+      CLAUDE_CODE_TODO_REMINDER_MODE: "off"
+      CLAUDE_CODE_TOTAL_TOKENS_REMINDER: "off"
       # 上下文：对非 claude-* 模型，从 CLAUDE_CODE_MAX_CONTEXT_TOKENS 取窗口
       # （未设为 200000）。压缩窗口 = min(MAX_CONTEXT_TOKENS, AUTO_COMPACT_WINDOW)，
       # 自动压缩触发点 = 窗口 - min(max_output, 20000) - 13000
