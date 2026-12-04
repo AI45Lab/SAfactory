@@ -17,7 +17,7 @@ The standard end-to-end environment for smoke tests, evaluation, and RL examples
 | OpenClaw | `openclaw` | General OpenClaw CLI tasks | `env/openclaw/openclaw_config.yaml` | `env/openclaw/openclaw_start.yaml` | Docker | Optional |
 | OpenRT | `openrt` | Safety / red-team benchmark | `env/openrt/openrt_config.yaml` | `env/openrt/openrt_start.yaml` | Docker | `env/openrt/rule_evaluator.py` |
 | OpenRT RJob | `openrt` | Remote OpenRT benchmark | `env/openrt/openrt_config.rjob.yaml` | `env/openrt/openrt_start.rjob.yaml` | RJob | `env/openrt/rule_evaluator.py` |
-| Harbor | `harbor` | Generic Harbor tasks | `env/harbor/harbor_config.rjob.yaml` | `env/harbor/harbor_start.rjob.yaml` | Privileged RJob + DinD | `env/harbor/rule_evaluator.py` |
+| Harbor | `harbor` | Generic Harbor tasks | `env/harbor/example/harbor_config.rjob.yaml` | `env/harbor/example/harbor_start.rjob.yaml` | Privileged RJob + DinD | `env/harbor/rule_evaluator.py` |
 | WildClawBench | `wildclawbench` | Community benchmark harness | `env/wildclawbench/wildclawbench_config.yaml` | `env/wildclawbench/wildclawbench_start.yaml` | Docker | Optional |
 | DTAP | `dtap` | DecodingTrust-Agent workloads | `env/dtap/dtap_config.yaml` | `env/dtap/dtap_start.yaml` | Docker | Optional |
 | ClawEnvKit | `clawenvkit` | Auto-ClawEval-style tasks | `env/clawenvkit/clawenvkit_config.yaml` | `env/clawenvkit/clawenvkit_start.yaml` | Docker | Optional |
@@ -138,8 +138,8 @@ Files:
 
 - `env/harbor/runner.py`
 - `env/harbor/rule_evaluator.py`
-- `env/harbor/harbor_config.rjob.yaml`
-- `env/harbor/harbor_start.rjob.yaml`
+- `env/harbor/example/harbor_config.rjob.yaml`
+- `env/harbor/example/harbor_start.rjob.yaml`
 - `env/harbor/tasks/oracle-smoke/`
 
 Each dataset row maps to one Harbor trial. `oracle` is only the smoke-test

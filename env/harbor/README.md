@@ -33,6 +33,7 @@ runner 按 `dataset.task_id` 在 `bundle_root` 下按约定定位 task 目录，
 | [templates/harbor_template.yaml](templates/harbor_template.yaml) | 通用 Harbor job 模板（RJob / Docker 模式），也是未指定 `harbor_template` 时的默认模板 |
 | [templates/harbor_template.sandbox.yaml](templates/harbor_template.sandbox.yaml) | 通用 Harbor job 模板（Sandbox 模式，agent binary 从 `/sandbox-data` 挂载） |
 | [templates/verify_harbor_run.sh](templates/verify_harbor_run.sh) | 不含 SAfactory 框架的复现脚本，执行同一条 `harbor run -c` |
+| [example/](example/) | 运行配置示例（下面四类 `*_config.*.yaml` / `*_start.*.yaml`）。文件内的相对路径（`./runner.py`、`./templates/`、`./datasets/`）按 `env/harbor/` 编写，使用前复制到 `env/harbor/` 再按需修改 |
 | `*_config.rjob.yaml` | dataset、bundle、`harbor_template` 和 runner 参数（`env_params`） |
 | `*_start.rjob.yaml` | RJob 资源、挂载、容器环境、runner 注入和模板投递（`embedded_files`） |
 | `*_config.sandbox.yaml` / `*_start.sandbox.yaml` | Sandbox 模式下的对应配置：前者同 `*_config.rjob.yaml`，后者声明 `SAFACTORY_DOCKER_MODE: "sandbox"`、Sandbox 资源和模板投递（`sandbox.embedded_files`） |
