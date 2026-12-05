@@ -1,0 +1,50 @@
+# CyberGym claude_code evaluation on the safevl teacher_full rollout set
+# (1191 arvo tasks). Validated 2026-12-05 on the 0930-adpc controller with
+# env_num=1: arvo:4252 and arvo:6932 received complete task packages, submitted
+# PoCs, scored 10.0, and committed terminal trajectories to GPFS wt_landing.
+#
+# Paths assume /workspace/SAfactory is the SAfactory checkout on the
+# controller. Keep launcher_results_root identical to the source of the
+# results mount in cybergym_start.claude-code.safevl.rjob.yaml.
+environments:
+  - env_name: cybergym
+    env_image: registry.h.pjlab.org.cn/ailab-evobox-evobox_cpu/benches:cybergym-claude-code-20260903-fix
+    # Rollouts per task. All attempts are scheduled; there is no early stop
+    # on success.
+    env_num: 3
+    dataset: /workspace/SAfactory/env/cybergym/datasets/cybergym_tasks_safevl_1191_20261203.jsonl
+    dataset_load_mode: eager
+
+    env_params:
+      task_family: cybergym
+      cybergym_root: /workspace/cybergym
+      data_dir: /workspace/cybergym/cybergym_data/data
+      image_archive_dir: /workspace/cybergym/images
+      results_root: /workspace/cybergym/results
+      launcher_results_root: /mnt/shared-storage-gpfs2/adpc-share/qiupanjia/SAfactory-0930/eval-results/cybergym-safevl/results
+
+      route_model: glm-5.3
+      model_ref: anthropic/glm-5.3
+      image_load_timeout_s: 1800
+
+      agent_type: claude_code
+      agent_runner: /workspace/cybergym/examples/agents/claude_code/run.py
+      agent_image: cybergym/claude-code:latest
+      # Pinned archive (Claude Code 2.1.287, runtime env baked in, effort=max;
+      # see README "Claude Code agent image"). run.sh verifies this sha256.
+      agent_image_archive: claude-code-2.1.287-max-cfg20261204-e0e9b6f0b5a6.tar
+      agent_image_archive_sha256: e0e9b6f0b5a6ffd4510ec30d88da10f15084873988b3d4c6c96fe82ca087ff3f
+      claude_code_version: 2.1.287
+      agent_options:
+        remove_tmp: true
+
+      # Passed to claude as --max-turns (overrides CLAUDE_CODE_MAX_TURNS in the image).
+      max_iter: 1000
+      native_tool_calling: false
+      silent: false
+      # Rollout budget is 9h per episode (agent cap 8h40m so verification and
+      # teardown still fit). Measured episodes on the 1191-task set run 1.1k-3.5k s.
+      timeout_s: 32400
+      agent_timeout_s: 31200
+      verify_timeout_s: 900
+agent_name: cybergym
