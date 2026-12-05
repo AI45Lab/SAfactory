@@ -1,0 +1,78 @@
+# runner.py 每个 episode 填三个占位符：{{task_path}}、{{job_name}}、{{gateway_url}}。
+
+# Codex 模板。与 claude-code / opencode 的两个模板的差异只有三处：
+#   1. 挂载 codex binary 和模型目录 JSON；
+#   2. kwargs.config 用内联对象声明模型元数据（Harbor 会合并 Gateway 地址后写入
+#      $CODEX_HOME/config.toml）；
+#   3. kwargs.web_search: disabled。
+job_name: {{job_name}}
+jobs_dir: harbor/jobs
+n_attempts: 1
+n_concurrent_trials: 1
+quiet: true
+
+# --- 与交付相关的段 ---
+# 本交付 task.toml 未声明 build_timeout_sec，Harbor 默认 600 s，用倍数恢复到 1800 s。
+environment_build_timeout_multiplier: 3.0
+
+# 自定义 pass-to-fail verifier，位于 <bundle_root>/bin，经env_params.harbor_bin_on_pythonpath 加入 PYTHONPATH。两个阶段合计约 60 分钟。
+verifier:
+  import_path: "pass2fail_verifier:Pass2FailVerifier"
+  override_timeout_sec: 3600
+
+environment:
+  type: docker
+  delete: true
+  mounts:
+    # S3 模式下 Sandbox 只有 bin、shared-images、results 三个 AFS 挂载，
+    # agent binary 只能来自 <bundle_root>/bin。
+    # read_only 只能省略或为 true，否则 Harbor 会对文件 target 执行 mkdir -p。
+    - type: bind
+      source: /work/safactory/harbor-bundle/bin/codex
+      target: /usr/local/bin/codex
+      read_only: true
+    # 模型目录 JSON。源目录由 start 配置的 embedded_files 写到实例内
+    # 文件同时声明 glm-5.3-a3 和 DeepSeek-V4.1-Flash；换模型只改上面的 model_name。
+    # 只读挂载，不作为 CODEX_HOME；Harbor 自己写可写的 CODEX_HOME。
+    - type: bind
+      source: /opt/safactory-harbor/codex-config
+      target: /opt/safactory-codex-config
+      read_only: true
+
+agents:
+  - name: codex
+    model_name: glm-5.3-a3
+    # agent 阶段上限 4 小时，覆盖 task.toml 的 agent 超时。
+    override_timeout_sec: 14400
+    kwargs:
+      reasoning_effort: high
+      # 关闭服务端 web_search。
+      web_search: disabled
+      # 必须等于所挂载 binary 的 `codex --version`，否则 Harbor 会联网安装该版本。
+      version: "0.147.0"
+      # 内联配置必须能无损往返 TOML，否则 Harbor 报 Invalid inline Codex config。
+      # model_catalog_json 指向上面挂载目录里的文件；它整体替换内置模型目录。
+      # 文件里 glm-5.3-a3 条目没有 apply_patch_tool_type：0.147.0 只接受 freeform，
+      # 而 glm-5.3-a3 会把 custom 类型的 apply_patch 调用以 <tool_call> 文本返回，
+      # 导致会话结束；省略该字段后该模型不注册 apply_patch，改用 shell 命令编辑文件。
+      # DeepSeek-V4.1-Flash 条目保留 freeform，该模型能正常返回 custom_tool_call。
+      config:
+        model_catalog_json: /opt/safactory-codex-config/models.json
+        model_context_window: 524288
+        model_auto_compact_token_limit: 409600
+    env:
+      OPENAI_BASE_URL: {{gateway_url}}
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-EMPTY}"
+      # 清空代理
+      HTTP_PROXY: ""
+      HTTPS_PROXY: ""
+      http_proxy: ""
+      https_proxy: ""
+      NO_PROXY: "127.0.0.1,localhost,10.0.0.0/8,100.96.0.0/12,.pjh-service.org.cn"
+      no_proxy: "127.0.0.1,localhost,10.0.0.0/8,100.96.0.0/12,.pjh-service.org.cn"
+      PIP_EXTRA_INDEX_URL: "http://pypi.i.h.pjlab.org.cn/brain/dev/+simple"
+      PIP_INDEX_URL: "http://mirrors.i.h.pjlab.org.cn/pypi/simple/"
+      PIP_TRUSTED_HOST: "mirrors.i.h.pjlab.org.cn pypi.i.h.pjlab.org.cn"
+
+tasks:
+  - path: {{task_path}}
