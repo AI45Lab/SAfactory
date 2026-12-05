@@ -669,6 +669,8 @@ class CloudStrategy(StorageStrategy):
             clauses.append(f"job_id = '{_escape_sql_literal(query.job_id)}'")
         if query.env_id:
             clauses.append(f"env_id = '{_escape_sql_literal(query.env_id)}'")
+        if query.group_id is not None:
+            clauses.append(f"group_id = '{_escape_sql_literal(query.group_id)}'")
         if query.after_id:
             clauses.append(f"id > {int(query.after_id)}")
         if query.finished is not None:
@@ -705,10 +707,18 @@ class CloudStrategy(StorageStrategy):
         updates: Dict[str, Any],
     ) -> int:
         await self.init()
-        allowed = {"env_name", "env_params", "image", "group_id", "finished"}
+        allowed = {"env_name", "env_params", "image", "group_id", "finished", "is_successed"}
         unknown = set(updates) - allowed
         if unknown:
             raise ValueError(f"Unknown environment update fields: {sorted(unknown)}")
+        if query.group_id is not None:
+            updated = await asyncio.to_thread(
+                self.env_manager.update_configs_where, self._environment_filter_query(query), updates
+            )
+            # The SDK returns a count, not env_ids. Drop the read cache once per
+            # bulk write instead of scanning all cached rows for every group.
+            self._env_configs.clear()
+            return updated
         rows = await self.list_environment_rows(query)
         updated = 0
         for row in rows:

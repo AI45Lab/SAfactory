@@ -534,6 +534,12 @@ def load_simulation_run_config(args: Any) -> SimulationRunConfig:
     agent_start_config = getattr(args, "agent_start_config", None)
 
     storage_type = str(args.storage_type or "sqlite").strip().lower()
+    stop_after_success_score = getattr(args, "stop_after_success_score", None)
+    if stop_after_success_score is not None:
+        if storage_type != "cloud":
+            raise ValueError("--stop-after-success-score requires --storage-type cloud")
+        if not 0 <= stop_after_success_score <= 10:
+            raise ValueError("--stop-after-success-score must be a finite number between 0 and 10")
     db_url = _db_url_for_storage(storage_type, getattr(args, "db_path", None))
     _validate_storage_db_url(storage_type, db_url)
 
@@ -657,6 +663,8 @@ def load_simulation_run_config(args: Any) -> SimulationRunConfig:
         flush_interval=float(args.flush_interval),
         rl_group_size=int(args.rl_group_size),
         rl_epoch=max(1, int(args.rl_epoch)),
+        repeat_dataset_sequence=bool(getattr(args, "repeat_dataset_sequence", False)),
+        stop_after_success_score=stop_after_success_score,
         evaluation_enabled=bool(args.evaluation_enabled),
         circuit_breaker_enabled=bool(getattr(args, "circuit_breaker", True)),
         circuit_breaker_window=_int_at_least(getattr(args, "circuit_breaker_window", 50), default=50, minimum=1),
