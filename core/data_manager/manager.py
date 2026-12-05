@@ -118,11 +118,14 @@ class DataManager:
         """Clear backend-local session caches without changing persisted rows."""
         return await self._strategy.clear_session_cache(session_ids, job_id=job_id)
 
-    async def mark_environment_finished(self, env_id: str) -> int:
-        """Mark one environment completed for this job."""
+    async def mark_environment_finished(self, env_id: str, *, is_successed: Optional[bool] = None) -> int:
+        """Mark one environment completed, including an evaluated result when supplied."""
+        updates = {"finished": True}
+        if is_successed is not None:
+            updates["is_successed"] = is_successed
         updated = await self._strategy.update_environment_rows(
             EnvironmentQuery(job_id=self.job_id, env_id=env_id, is_deleted=False),
-            {"finished": True},
+            updates,
         )
         if updated != 1:
             raise RuntimeError(
@@ -130,6 +133,15 @@ class DataManager:
                 f"updated={updated}"
             )
         return updated
+
+    async def mark_group_finished(self, group_id: str) -> int:
+        """Close the Cloud group's remaining environment rows without assigning scores."""
+        if self.storage_type != "cloud" or not self.job_id.strip() or not group_id.strip():
+            raise ValueError("mark_group_finished requires Cloud storage and nonempty job_id and group_id")
+        return await self._strategy.update_environment_rows(
+            EnvironmentQuery(job_id=self.job_id, group_id=group_id, finished=False),
+            {"finished": True},
+        )
 
     async def list_environment_rows(
         self,

@@ -388,7 +388,7 @@ class SimulationWorkerGroup:
                                 )
                             result.total_reward = eval_result.normalized_score_10
                             with trace.span("mark_environment_finished"):
-                                await self.data_manager.mark_environment_finished(lease.agent_id)
+                                await self._finish_scored_environment(lease, eval_result)
                         elif result.truncated:
                             # The session ran to the inner limit but produced
                             # no score: keep the trajectory as truncated.
@@ -654,6 +654,31 @@ class SimulationWorkerGroup:
         elif outer_timeout or truncated:
             result.status = "truncated"
             result.truncated = True
+
+    async def _finish_scored_environment(self, lease: SimulationAgentLease, evaluation: EvalResult) -> None:
+        threshold = getattr(self.cfg, "stop_after_success_score", None)
+        if threshold is None or self.cfg.storage_type != "cloud" or evaluation.status != EvalStatus.SUCCEEDED.value:
+            await self.data_manager.mark_environment_finished(lease.agent_id)
+            return
+
+        passed = evaluation.normalized_score_10 >= threshold
+        await self.data_manager.mark_environment_finished(lease.agent_id, is_successed=passed)
+        if not passed or not lease.group_id.strip():
+            return
+
+        # The session and its score are durable. Retry only the group update.
+        for attempt in range(1, 4):
+            try:
+                await self.data_manager.mark_group_finished(lease.group_id)
+                return
+            except Exception:
+                if attempt == 3:
+                    log.exception(
+                        "Could not finish group after %d attempts: job=%s group=%s",
+                        attempt, self.cfg.job_id, lease.group_id,
+                    )
+                    return
+                await asyncio.sleep(0.25 * attempt)
 
     async def _commit_truncated_without_reward(
         self,

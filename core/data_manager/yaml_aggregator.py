@@ -6,10 +6,12 @@ import asyncio
 import logging
 import os
 import uuid
+from collections import defaultdict
+from itertools import chain
 from pathlib import Path
 from typing import Any, Dict, List, Set, Union
 
-from .load_yaml import load_yaml_configs
+from .load_yaml import DATASET_BLOCK_END, load_yaml_configs
 
 log = logging.getLogger("yaml_aggregator")
 
@@ -130,6 +132,7 @@ async def sync_configs_to_db(
     *,
     rebuild_table: bool = False,
     resume: bool = False,
+    repeat_dataset_sequence: bool = False,
 ) -> List[Dict[str, Any]]:
     """Synchronize configs without leaking a connection or backend client."""
     if storage_type not in {"sqlite", "cloud"}:
@@ -172,7 +175,9 @@ async def sync_configs_to_db(
         if existing:
             await data_manager.delete_job_rows(job_id)
 
-        rows = _expand_environment_rows(job_id, yaml_configs)
+        rows = _expand_environment_rows(
+            job_id, yaml_configs, repeat_dataset_sequence=repeat_dataset_sequence
+        )
         startup_count = max(0, int(startup_submit_count))
         followup_batch = max(1, int(followup_submit_batch))
         first_batch = rows[:startup_count]
@@ -239,9 +244,12 @@ async def delete_resume_session_steps(
     return deleted_steps
 
 
-def _expand_environment_rows(job_id: str, yaml_configs: List[Dict]) -> List[Dict[str, Any]]:
+def _expand_environment_rows(
+    job_id: str, yaml_configs: List[Dict], *, repeat_dataset_sequence: bool = False
+) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
-    for config in yaml_configs:
+    replica_rounds: dict[int, list[Dict[str, Any]]] = defaultdict(list)
+    for index, config in enumerate(yaml_configs, start=1):
         env_name = str(config["env_name"]).strip()
         env_params = config.get("env_params") or {}
         image = config.get("env_image") or ""
@@ -252,8 +260,9 @@ def _expand_environment_rows(job_id: str, yaml_configs: List[Dict]) -> List[Dict
                 f"env_num must be a positive integer, got {env_num!r} for env '{env_name}'"
             )
         group_id = str(uuid.uuid5(uuid.NAMESPACE_OID, f"{env_name}:{task_idx}"))
-        for _ in range(env_num):
-            rows.append({
+        for replica in range(env_num):
+            target = replica_rounds[replica] if repeat_dataset_sequence else rows
+            target.append({
                 "job_id": job_id,
                 "env_id": str(uuid.uuid4()),
                 "env_name": env_name,
@@ -261,4 +270,7 @@ def _expand_environment_rows(job_id: str, yaml_configs: List[Dict]) -> List[Dict
                 "image": str(image),
                 "group_id": group_id,
             })
+        if repeat_dataset_sequence and (config.get(DATASET_BLOCK_END) or index == len(yaml_configs)):
+            rows.extend(chain.from_iterable(replica_rounds.values()))
+            replica_rounds.clear()
     return rows

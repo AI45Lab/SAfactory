@@ -12,6 +12,7 @@ from core.runtime_metadata import SAFACTORY_INTERNAL_ENV_KEY
 log = logging.getLogger("core.data_manager.load_yaml")
 
 DATASET_REF_KEY = "__dataset_ref__"
+DATASET_BLOCK_END = "_dataset_block_end"
 
 
 @lru_cache(maxsize=16)
@@ -316,5 +317,8 @@ def load_yaml_configs(yaml_path: str) -> List[Dict]:
                 "env_image": env.get("env_image", "")
             }
             configs.append(config)
+
+        # Retain each YAML block boundary when configs are flattened and copied across epochs.
+        configs[-1][DATASET_BLOCK_END] = True
 
     return configs

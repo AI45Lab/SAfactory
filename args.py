@@ -220,6 +220,17 @@ def parse_simulation_args(argv: Sequence[str] | None = None) -> argparse.Namespa
     parser.add_argument("--rl-group-size", type=int, default=0)
     parser.add_argument("--rl-epoch", type=int, default=1)
     parser.add_argument(
+        "--repeat-dataset-sequence",
+        action="store_true",
+        help="Generate all rows of each dataset once per replica within each epoch.",
+    )
+    parser.add_argument(
+        "--stop-after-success-score",
+        type=float,
+        metavar="SCORE",
+        help="Cloud only. Mark the group's existing environment rows finished when a committed evaluation score reaches this threshold (0–10).",
+    )
+    parser.add_argument(
         "--enable-evaluation",
         dest="evaluation_enabled",
         action="store_true",

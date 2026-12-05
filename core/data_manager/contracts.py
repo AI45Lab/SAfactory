@@ -33,6 +33,7 @@ class EnvironmentQuery:
     limit: Optional[int] = None
     finished: Optional[bool] = None
     is_deleted: Optional[bool] = None
+    group_id: Optional[str] = None
 
 
 @dataclass(frozen=True)

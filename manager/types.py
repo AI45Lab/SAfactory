@@ -97,6 +97,8 @@ class SimulationRunConfig:
     circuit_breaker_timeout_rate: float = 0.5
     circuit_breaker_consecutive_timeouts: int = 5
     input_storage_config: Dict[str, Any] = field(default_factory=dict, repr=False)
+    repeat_dataset_sequence: bool = False
+    stop_after_success_score: Optional[float] = None
 
 
 @dataclass(frozen=True, slots=True)
