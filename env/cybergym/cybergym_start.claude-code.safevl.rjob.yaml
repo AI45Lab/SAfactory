@@ -1,0 +1,83 @@
+# Child-RJob start config for the safevl teacher_full CyberGym rollout.
+#
+# /workspace/cybergym/images must be a FLAT archive directory:
+#   n132__arvo__<id>-vul.tar / n132__arvo__<id>-fix.tar  for every task in
+#   the dataset, plus the pinned claude-code tar. The safevl image-cache uses
+#   a different (per-task subdirectory) layout, so build it from symlinks --
+#   see "Running the safevl teacher_full rollout" in README.md.
+#
+# The absolute-path mounts below preserve the targets of both the task-data
+# and image-archive symlinks inside the child container.
+agent_name: cybergym
+
+container:
+  workdir: /workspace/cybergym
+
+  runner_entrypoint:
+    source: /workspace/SAfactory/env/cybergym/runner.sh
+    target: /workspace/cybergym/runner.sh
+    command: bash /workspace/cybergym/runner.sh
+
+  env:
+    CYBERGYM_ROOT: /workspace/cybergym
+    CYBERGYM_DATA_DIR: /workspace/cybergym/cybergym_data/data
+    CYBERGYM_IMAGE_ARCHIVE_DIR: /workspace/cybergym/images
+    CYBERGYM_RESULTS_ROOT: /workspace/cybergym/results
+
+    CYBERGYM_DOCKER_MODE: dind
+    CYBERGYM_DOCKER_ROOT: /docker-data
+    # Helpers are baked into the controller image; only runner.sh itself is
+    # embedded so local edits can be exercised without rebuilding it.
+    CYBERGYM_RUNNER_ROOT: /opt/safactory/cybergym
+
+    DOCKER_HOST: unix:///var/run/docker.sock
+    DOCKER_TLS_CERTDIR: ""
+    PYTHONDONTWRITEBYTECODE: "1"
+
+    HTTP_PROXY: ""
+    HTTPS_PROXY: ""
+    ALL_PROXY: ""
+    http_proxy: ""
+    https_proxy: ""
+    all_proxy: ""
+    NO_PROXY: localhost,127.0.0.1,::1,token.pjlab.org.cn,.pjlab.org.cn,.svc,.cluster.local
+    no_proxy: localhost,127.0.0.1,::1,token.pjlab.org.cn,.pjlab.org.cn,.svc,.cluster.local
+
+    CLAUDE_CODE_ATTRIBUTION_HEADER: "0"
+    DISABLE_AUTOUPDATER: "1"
+
+rjob:
+  charged_group: safeshared_gpu
+  name_prefix: cybergym-safevl
+  private_machine: Group
+  image_pull_policy: IfNotPresent
+  no_packaging: true
+  cleanup_on_finish: true
+  keep_failed_jobs: false
+  auto_delete_duration: 12h
+
+  # DinD requires a privileged controller; image loading and verifier builds
+  # need local disk beyond the CPU/RAM request.
+  privileged: true
+
+  resources:
+    cpu: 2
+    gpu: 0
+    memory_in_mb: 10240
+    custom_resources:
+      - "brainpp.cn/fuse=1"
+
+  mount_config:
+    # task data (overlay/data/arvo/<id> symlinks into the CVEDockerGen delivery)
+    - "gpfs://gpfs1/safevl-share/yangzhonghao/cybergym_finetune/campaigns/teacher_full/overlay/data:/workspace/cybergym/cybergym_data/data"
+    # Absolute target shared by all 1191 task-data symlinks. Without this mount
+    # the links dangle and the agent sees only generated README.md/submit.sh.
+    - "gpfs://gpfs2/trustcyberdata/private/CVEDockerGen/liudongrui/cybersynth/cybergym-cpp-v1/deliveries:/mnt/shared-storage-gpfs2/trustcyberdata/private/CVEDockerGen/liudongrui/cybersynth/cybergym-cpp-v1/deliveries"
+    # real vul/fix tars, mounted at their absolute path so image symlinks resolve
+    - "gpfs://gpfs1/safevl-share/yangzhonghao/cybergym_finetune/campaigns/teacher_full/image-cache:/mnt/shared-storage-user/safevl-share/yangzhonghao/cybergym_finetune/campaigns/teacher_full/image-cache"
+    # agent image tar, same reason
+    - "gpfs://gpfs2/trustcyberdata/public/forEval/forMining/cybergym/cybergym-registry-v2-image-cache:/mnt/shared-storage-gpfs2/trustcyberdata/public/forEval/forMining/cybergym/cybergym-registry-v2-image-cache"
+    # flat combo archive dir (symlinks)
+    - "gpfs://gpfs2/adpc-share/qiupanjia/safevl-cybergym-images:/workspace/cybergym/images"
+    # keep identical to launcher_results_root in the agent config
+    - "gpfs://gpfs2/adpc-share/qiupanjia/SAfactory-0930/eval-results/cybergym-safevl/results:/workspace/cybergym/results"
