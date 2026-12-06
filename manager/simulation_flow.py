@@ -145,6 +145,7 @@ class SimulationFlow:
             self.cfg.followup_submit_batch,
             rebuild_table=self.cfg.rebuild_table,
             resume=self.cfg.resume,
+            repeat_dataset_sequence=getattr(self.cfg, "repeat_dataset_sequence", False),
         )
         self.manager_cfg = build_manager_runtime_config(self.cfg)
         cleanup_environments = resume_environments
