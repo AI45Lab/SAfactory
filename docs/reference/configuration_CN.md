@@ -164,7 +164,8 @@ environments:
 
 - `env_params.dataset` 设置为 dataset 行。
 - 注入 config path、dataset path、dataset name 和 load mode 等内部元数据。
-- 基于 `env_name` 和 task index 生成确定性的 `group_id`。
+- 基于 `env_name`、config 块序号和 task index 生成确定性的 `group_id`。共用同一个
+  `env_name` 的两个 `environments` 条目即使 `task_idx` 相同，也会分属不同的组。
 
 ## Agent Start Config YAML
 

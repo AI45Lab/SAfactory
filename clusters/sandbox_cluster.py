@@ -68,17 +68,26 @@ def _with_bundle_volumes(cfg: Mapping[str, Any], env_params: Mapping[str, Any]) 
         )
     if any(not isinstance(overrides[key], str) or not overrides[key].strip() for key in overrides):
         raise RuntimeConfigurationError("env_params.bundle_volumes values must be non-empty strings")
+    # Two mounts sharing one subPath passes validation but is always a mistake:
+    # bin would shadow shared-images (or the reverse) inside the Sandbox.
+    if PurePosixPath(overrides["bin"]) == PurePosixPath(overrides["shared_images"]):
+        raise RuntimeConfigurationError(
+            "env_params.bundle_volumes bin and shared_images must point at different subPaths"
+        )
     root = str(env_params.get("bundle_root") or "").rstrip("/")
     if not root.startswith("/"):
         raise RuntimeConfigurationError("env_params.bundle_root is required for bundle_volumes")
     targets = {
-        f"{root}/bin": overrides["bin"],
-        f"{root}/shared-images": overrides["shared_images"],
+        PurePosixPath(f"{root}/bin"): overrides["bin"],
+        PurePosixPath(f"{root}/shared-images"): overrides["shared_images"],
     }
     volumes = [dict(volume) for volume in cfg["volumes"]]
     replaced = 0
     for volume in volumes:
-        mount_path = str(volume.get("mountPath") or "")
+        # _validate_harbor_s3_volumes compares mountPaths as PurePosixPath, so a
+        # trailing slash is tolerated there; compare the same way or the override
+        # fails with a message that points at nothing.
+        mount_path = PurePosixPath(str(volume.get("mountPath") or ""))
         if mount_path in targets:
             volume["subPath"] = str(targets[mount_path])
             replaced += 1
@@ -87,6 +96,33 @@ def _with_bundle_volumes(cfg: Mapping[str, Any], env_params: Mapping[str, Any]) 
             "bundle_volumes requires <bundle_root>/bin and <bundle_root>/shared-images mounts"
         )
     return {**cfg, "volumes": volumes}
+
+
+def _resolve_harbor_volumes(
+    cfg: Mapping[str, Any], env_name: str, env_params: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Apply per-row bundle volume overrides for a Harbor S3 episode.
+
+    ``bundle_volumes`` is launcher-side state: it is only meaningful together
+    with an S3 ``bundle_source``. Any other combination is rejected instead of
+    silently mounting the start config's default subPaths.
+    """
+    source = env_params.get("bundle_source")
+    harbor_s3 = (
+        str(env_name) == "harbor"
+        and isinstance(source, Mapping)
+        and source.get("type") == "s3"
+    )
+    if harbor_s3:
+        resolved = _with_bundle_volumes(cfg, env_params)
+        _validate_harbor_s3_volumes(env_params.get("bundle_root"), resolved)
+        return resolved
+    if env_params.get("bundle_volumes") is not None:
+        raise RuntimeConfigurationError(
+            "env_params.bundle_volumes requires env_name 'harbor' with "
+            "env_params.bundle_source.type 's3'"
+        )
+    return dict(cfg)
 
 
 def sandbox_results_setup_command(result_dir: str) -> str:
@@ -269,11 +305,9 @@ class SandboxClusterBackend(ClusterBackend):
         env_params: Dict[str, Any],
         group_id: str,
     ) -> PoolEntry:
-        cfg = self._config_for_env(env_name)
-        source = env_params.get("bundle_source")
-        if env_name == "harbor" and isinstance(source, Mapping) and source.get("type") == "s3":
-            cfg = _with_bundle_volumes(cfg, env_params)
-            _validate_harbor_s3_volumes(env_params.get("bundle_root"), cfg)
+        cfg = _resolve_harbor_volumes(
+            self._config_for_env(env_name), env_name, env_params,
+        )
         run_command = str(cfg.get("run_command") or "").strip()
         if not run_command:
             raise ValueError(f"Sandbox run_command is required for agent {env_name!r}")

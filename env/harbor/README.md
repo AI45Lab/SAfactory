@@ -444,6 +444,11 @@ start config 的 `sandbox.embedded_files` 要投递用到的所有模板，`volu
 仍需保留。多个条目必须使用同一个 `env_image`；`sandbox.command_timeout_s` 和
 `lifecycle_minutes` 按所有条目里的最大值配置。
 
+`bundle_volumes` 只在 launcher 分配 Sandbox 时读取，不会进入 runner，也不改变容器内
+路径；它必须和 `bundle_source.type: s3` 一起出现，`bin` 与 `shared_images` 必须是两个
+不同的相对 AFS subPath。写错组合、缺 `bundle_source`、或在非 `harbor` 环境上声明它，
+launcher 会在创建 Sandbox 前直接报错，而不是回落到 start config 的默认卷。
+
 每条 dataset 记录展开后都有自己的 config 序号，`group_id` 由
 `env_name + config 序号 + task_idx` 生成，因此不同数据集里相同 `task_idx` 的任务不会在
 `--stop-after-success-score` 下互相提前结束。

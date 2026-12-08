@@ -164,7 +164,9 @@ For each dataset item, Safactory sets:
 
 - `env_params.dataset` to the dataset row.
 - internal metadata with config path, dataset path, dataset name, and load mode.
-- a deterministic `group_id` based on `env_name` and task index.
+- a deterministic `group_id` based on `env_name`, the config block's index, and
+  task index. Two `environments` entries that share an `env_name` therefore keep
+  separate groups even when their `task_idx` values collide.
 
 ## Agent Start Config YAML
 
