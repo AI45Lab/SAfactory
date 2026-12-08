@@ -2,6 +2,7 @@ import pytest
 
 from clusters.sandbox_cluster import (
     RuntimeConfigurationError,
+    _resolve_harbor_volumes,
     _validate_harbor_s3_volumes,
     _with_bundle_volumes,
 )
@@ -139,3 +140,117 @@ def test_bundle_volumes_requires_expected_mounts():
                 },
             },
         )
+
+
+def test_bundle_volumes_tolerates_trailing_slash_on_mount_paths():
+    # _validate_harbor_s3_volumes compares mountPaths as PurePosixPath, so a
+    # trailing slash passes it; the override must not be stricter than that.
+    cfg = _sandbox_cfg()
+    cfg["volumes"][0]["mountPath"] = f"{BUNDLE_ROOT}/bin/"
+    cfg["volumes"][1]["mountPath"] = f"{BUNDLE_ROOT}/shared-images/"
+
+    _validate_harbor_s3_volumes(BUNDLE_ROOT, cfg)
+    updated = _with_bundle_volumes(
+        cfg,
+        {
+            "bundle_root": BUNDLE_ROOT,
+            "bundle_volumes": {
+                "bin": "harbor_delivery/cve/bin",
+                "shared_images": "harbor_delivery/cve/shared-images",
+            },
+        },
+    )
+
+    assert [volume["subPath"] for volume in updated["volumes"]] == [
+        "harbor_delivery/cve/bin",
+        "harbor_delivery/cve/shared-images",
+        "results",
+    ]
+
+
+def test_bundle_volumes_rejects_identical_subpaths():
+    with pytest.raises(RuntimeConfigurationError, match="different subPaths"):
+        _with_bundle_volumes(
+            _sandbox_cfg(),
+            {
+                "bundle_root": BUNDLE_ROOT,
+                "bundle_volumes": {
+                    "bin": "harbor_delivery/cve",
+                    "shared_images": "harbor_delivery/cve/",
+                },
+            },
+        )
+
+
+def test_resolve_harbor_volumes_applies_overrides_for_s3_bundle():
+    resolved = _resolve_harbor_volumes(
+        _sandbox_cfg(),
+        "harbor",
+        {
+            "bundle_root": BUNDLE_ROOT,
+            "bundle_source": {"type": "s3", "profile": "delivery-b"},
+            "bundle_volumes": {
+                "bin": "harbor_delivery/b/bin",
+                "shared_images": "harbor_delivery/b/shared-images",
+            },
+        },
+    )
+
+    assert [volume["subPath"] for volume in resolved["volumes"]] == [
+        "harbor_delivery/b/bin",
+        "harbor_delivery/b/shared-images",
+        "results",
+    ]
+
+
+def test_resolve_harbor_volumes_keeps_defaults_without_overrides():
+    resolved = _resolve_harbor_volumes(
+        _sandbox_cfg(),
+        "harbor",
+        {"bundle_root": BUNDLE_ROOT, "bundle_source": {"type": "s3", "profile": "a"}},
+    )
+
+    assert [volume["subPath"] for volume in resolved["volumes"]] == [
+        "harbor_delivery/bin",
+        "harbor_delivery/shared-images",
+        "results",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("env_name", "env_params"),
+    [
+        # override declared but the S3 source is missing -> would silently no-op
+        ("harbor", {"bundle_root": BUNDLE_ROOT, "bundle_volumes": {"bin": "a", "shared_images": "b"}}),
+        # source is not S3
+        (
+            "harbor",
+            {
+                "bundle_root": BUNDLE_ROOT,
+                "bundle_source": {"type": "local"},
+                "bundle_volumes": {"bin": "a", "shared_images": "b"},
+            },
+        ),
+        # a non-harbor env must not accept launcher-side volume overrides
+        (
+            "openclaw",
+            {
+                "bundle_root": BUNDLE_ROOT,
+                "bundle_source": {"type": "s3", "profile": "a"},
+                "bundle_volumes": {"bin": "a", "shared_images": "b"},
+            },
+        ),
+    ],
+)
+def test_resolve_harbor_volumes_rejects_unapplied_overrides(env_name, env_params):
+    with pytest.raises(RuntimeConfigurationError, match="bundle_volumes requires"):
+        _resolve_harbor_volumes(_sandbox_cfg(), env_name, env_params)
+
+
+def test_resolve_harbor_volumes_ignores_non_harbor_without_overrides():
+    cfg = _sandbox_cfg()
+
+    resolved = _resolve_harbor_volumes(cfg, "openclaw", {})
+
+    assert resolved == cfg
+    assert resolved is not cfg
