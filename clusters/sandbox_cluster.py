@@ -58,6 +58,37 @@ def _validate_harbor_s3_volumes(bundle_root: Any, cfg: Mapping[str, Any]) -> Non
             raise RuntimeConfigurationError("Harbor S3 volumes must use relative AFS subPaths")
 
 
+def _with_bundle_volumes(cfg: Mapping[str, Any], env_params: Mapping[str, Any]) -> Dict[str, Any]:
+    overrides = env_params.get("bundle_volumes")
+    if overrides is None:
+        return dict(cfg)
+    if not isinstance(overrides, Mapping) or set(overrides) != {"bin", "shared_images"}:
+        raise RuntimeConfigurationError(
+            "env_params.bundle_volumes must contain exactly bin and shared_images"
+        )
+    if any(not isinstance(overrides[key], str) or not overrides[key].strip() for key in overrides):
+        raise RuntimeConfigurationError("env_params.bundle_volumes values must be non-empty strings")
+    root = str(env_params.get("bundle_root") or "").rstrip("/")
+    if not root.startswith("/"):
+        raise RuntimeConfigurationError("env_params.bundle_root is required for bundle_volumes")
+    targets = {
+        f"{root}/bin": overrides["bin"],
+        f"{root}/shared-images": overrides["shared_images"],
+    }
+    volumes = [dict(volume) for volume in cfg["volumes"]]
+    replaced = 0
+    for volume in volumes:
+        mount_path = str(volume.get("mountPath") or "")
+        if mount_path in targets:
+            volume["subPath"] = str(targets[mount_path])
+            replaced += 1
+    if replaced != 2:
+        raise RuntimeConfigurationError(
+            "bundle_volumes requires <bundle_root>/bin and <bundle_root>/shared-images mounts"
+        )
+    return {**cfg, "volumes": volumes}
+
+
 def sandbox_results_setup_command(result_dir: str) -> str:
     """Create a shared results directory and verify it using this instance's UID."""
     path = Path(result_dir)
@@ -241,6 +272,7 @@ class SandboxClusterBackend(ClusterBackend):
         cfg = self._config_for_env(env_name)
         source = env_params.get("bundle_source")
         if env_name == "harbor" and isinstance(source, Mapping) and source.get("type") == "s3":
+            cfg = _with_bundle_volumes(cfg, env_params)
             _validate_harbor_s3_volumes(env_params.get("bundle_root"), cfg)
         run_command = str(cfg.get("run_command") or "").strip()
         if not run_command:
