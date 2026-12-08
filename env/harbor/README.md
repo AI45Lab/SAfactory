@@ -411,3 +411,39 @@ task 自身 `task.toml` 声明：
 Harbor 只按 task 定义创建环境、Agent 与 verifier 并产出 reward；它不从 dataset 推导
 task、不猜错误镜像名、也不补全缺失归档——这些在进入 `harbor run` 前已由 runner 和
 bundle loader 处理完毕。
+
+## 11. 一个 job 混跑多个 S3 交付
+
+`environments` 可以写多条 `env_name: harbor` 的条目；`dataset`、`bundle_source.profile`、
+`harbor_template` 都按条目生效。每个交付的 `bin/`、`shared-images/` 不同时，在
+`env_params.bundle_volumes` 里声明对应的 AFS subPath；launcher 创建该条目的 Sandbox 时
+会覆盖 start config 里的两个只读卷。没有写 `bundle_volumes` 的条目继续使用 start config
+的默认值。
+
+```yaml
+environments:
+  - env_name: harbor
+    dataset: ./datasets/a.jsonl
+    env_params:
+      bundle_source: {type: s3, profile: delivery-a}
+      bundle_volumes:
+        bin: harbor_delivery/a/bin
+        shared_images: harbor_delivery/a/shared-images
+      harbor_template: /opt/safactory-harbor/templates/harbor_a_job.s3.sandbox.yaml
+  - env_name: harbor
+    dataset: ./datasets/b.jsonl
+    env_params:
+      bundle_source: {type: s3, profile: delivery-b}
+      bundle_volumes:
+        bin: harbor_delivery/b/bin
+        shared_images: harbor_delivery/b/shared-images
+      harbor_template: /opt/safactory-harbor/templates/harbor_b_job.s3.sandbox.yaml
+```
+
+start config 的 `sandbox.embedded_files` 要投递用到的所有模板，`volumes` 里的默认 subPath
+仍需保留。多个条目必须使用同一个 `env_image`；`sandbox.command_timeout_s` 和
+`lifecycle_minutes` 按所有条目里的最大值配置。
+
+每条 dataset 记录展开后都有自己的 config 序号，`group_id` 由
+`env_name + config 序号 + task_idx` 生成，因此不同数据集里相同 `task_idx` 的任务不会在
+`--stop-after-success-score` 下互相提前结束。
