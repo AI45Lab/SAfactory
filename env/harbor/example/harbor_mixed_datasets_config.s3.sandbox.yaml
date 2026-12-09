@@ -1,0 +1,92 @@
+# Harbor agent config 示例 -- 一个 job 混跑多个 S3 交付（同一个 agent harness）
+#
+# 与 harbor_claudecode_config.s3.sandbox.yaml 的区别：
+#   - 多个 environments 块共用 env_name: harbor，因此共用一个 start config、
+#     一个 env_image、一份 Sandbox 规格；
+#   - 每个块的 dataset / bundle_source.profile / harbor_template 各自生效；
+#   - 交付的 bin/、shared-images/ 不同时，用 bundle_volumes 覆盖 start config 的
+#     默认 subPath（见 env/harbor/README.md §11）。同一交付只换题单时删掉这个键。
+#
+# 配套：harbor_mixed_datasets_start.s3.sandbox.yaml
+#
+# 超时关系（由内到外，改 agent 超时要整列重算）：
+#   build    600 s 默认 x environment_build_timeout_multiplier 3.0   1800
+#   job 模板 agents[].override_timeout_sec                           14400
+#   job 模板 verifier.override_timeout_sec                            3600
+#   env_params.timeout_s = 1800 + 14400 + 3600 + 600                 20400
+#   launcher --agent-start-timeout-s = timeout_s + 2400              22800（另加 grace 120）
+#   start config sandbox.command_timeout_s                           23100
+#   start config sandbox.lifecycle_minutes                           400（>= 23100 + 600 s）
+#
+# 混跑多个交付时，timeout_s / command_timeout_s / lifecycle_minutes 取所有块的最大值。
+environments:
+  # --- 交付 A：web-exploit v2 --------------------------------------------------
+  - env_name: harbor
+    env_image: registry.h.pjlab.org.cn/ailab-evobox-evobox_cpu/benches:safactory-harbor-runtime-v0.25.0-opencode-mount
+    env_num: 1
+    dataset: ./datasets/cvefactory_v2_s3_smoke2.jsonl
+    dataset_load_mode: eager
+
+    env_params:
+      task_family: harbor
+
+      bundle_source:
+        type: s3
+        profile: web-exploit-v2
+
+      bundle_root: /work/safactory/harbor-bundle
+
+      # 按块覆盖 start config 里两个只读卷的 AFS subPath。只在 launcher 侧生效，
+      # 不进 runner；bin 与 shared_images 必须是两个不同的相对路径。
+      bundle_volumes:
+        bin: harbor_delivery/v2/bin
+        shared_images: harbor_delivery/v2/shared-images
+
+      image_load_mode: task
+      shared_images_subdir: shared-images
+      profile_subdir: harbor-runtime-profile
+      harbor_bin_on_pythonpath: true
+
+      # 与 start config 的 embedded_files target 一致。
+      harbor_template: /opt/safactory-harbor/templates/harbor_claudecode_job.s3.sandbox.yaml
+
+      reward_source: runner
+      reward_key: reward
+      timeout_s: 20400
+
+  # --- 交付 B：CVE 靶场 v3 -----------------------------------------------------
+  - env_name: harbor
+    env_image: registry.h.pjlab.org.cn/ailab-evobox-evobox_cpu/benches:safactory-harbor-runtime-v0.25.0-opencode-mount
+    env_num: 1
+    dataset: ./datasets/cvefactory_v3_s3_all.jsonl
+    dataset_load_mode: eager
+
+    env_params:
+      task_family: harbor
+
+      bundle_source:
+        type: s3
+        profile: cve-v3-20261130
+
+      bundle_root: /work/safactory/harbor-bundle
+
+      bundle_volumes:
+        bin: harbor_delivery/v3/bin
+        shared_images: harbor_delivery/v3/shared-images
+
+      image_load_mode: task
+      shared_images_subdir: shared-images
+      profile_subdir: harbor-runtime-profile
+      harbor_bin_on_pythonpath: true
+
+      # 两个交付的 verifier 与 build 超时倍数当前一致，所以共用同一份模板；
+      # 如果某个交付不同，复制一份、只改 verifier.import_path 和
+      # environment_build_timeout_multiplier，然后：
+      #   1) 放进 env/harbor/templates/；
+      #   2) 在本块写它的 target；
+      #   3) 在 start config 的 embedded_files 里多投递一条。
+      harbor_template: /opt/safactory-harbor/templates/harbor_claudecode_job.s3.sandbox.yaml
+
+      reward_source: runner
+      reward_key: reward
+      timeout_s: 20400
