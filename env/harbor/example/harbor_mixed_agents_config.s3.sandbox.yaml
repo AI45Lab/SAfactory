@@ -29,6 +29,7 @@
 environments:
   # --- claude-code -------------------------------------------------------------
   - env_name: harbor
+    harness: claude-code
     env_image: registry.h.pjlab.org.cn/ailab-evobox-evobox_cpu/benches:safactory-harbor-runtime-v0.25.0-opencode-mount
     env_num: 1
     dataset: ./datasets/cvefactory_v2_s3_smoke2.jsonl
@@ -56,6 +57,7 @@ environments:
 
   # --- codex -------------------------------------------------------------------
   - env_name: harbor
+    harness: codex
     env_image: registry.h.pjlab.org.cn/ailab-evobox-evobox_cpu/benches:safactory-harbor-runtime-v0.25.0-opencode-mount
     env_num: 1
     # 可以是同一份题单，也可以是另一份；混 harness 不要求数据集相同。
@@ -92,6 +94,7 @@ environments:
   # 三个 harness 的值一致再混跑；不一致时先只混 claude-code + codex。
   #
   # - env_name: harbor
+  #   harness: opencode
   #   env_image: registry.h.pjlab.org.cn/ailab-evobox-evobox_cpu/benches:safactory-harbor-runtime-v0.25.0-opencode-mount
   #   env_num: 1
   #   dataset: ./datasets/cvefactory_v2_s3_smoke2.jsonl

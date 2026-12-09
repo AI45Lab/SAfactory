@@ -43,6 +43,7 @@ def build_gateway_step_row(
         "env_name": binding.env_name or "gateway",
         "llm_model": record.requested_model,
         "group_id": binding.group_id or "",
+        "harness": binding.harness,
         "job_id": job_id,
         "messages": messages,
         "request": record.request,

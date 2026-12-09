@@ -9,6 +9,7 @@ from typing import Any
 
 from core.data_manager.manager import DataManager
 from core.perf_trace import PerfTrace
+from core.runtime_metadata import SAFACTORY_INTERNAL_ENV_KEY
 
 from gateway.anthropic_messages import (
     AnthropicMessageConversionError,
@@ -94,6 +95,8 @@ class GatewayStorage:
                     binding.env_name = row.get("env_name")
                     binding.group_id = row.get("group_id")
                     binding.dataset = params.get("dataset") if isinstance(params, dict) else None
+                    internal = params.get(SAFACTORY_INTERNAL_ENV_KEY) if isinstance(params, dict) else None
+                    binding.harness = internal.get("harness") if isinstance(internal, dict) else None
                     binding.environment_checked = True
         except Exception:
             # A failed probe leaves the job unknown; a failed lookup is retried on

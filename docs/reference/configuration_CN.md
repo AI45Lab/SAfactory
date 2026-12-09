@@ -159,6 +159,7 @@ environments:
 | `dataset_load_mode` | 否 | 默认 `eager`。`parquet_row_ref` 为 parquet 文件保存轻量 row reference。 |
 | `dataset_columns` | 否 | 可选的 parquet 列白名单。使用 `parquet_row_ref` 时，仅向 runtime 物化这些列。 |
 | `env_params` | 否 | 通过 `SimulationStartRequest.env_params` 传给 runtime 的公开参数。 |
+| `harness` | 否 | 该块的 harness 标签（如 `codex`）。写进每条轨迹行的 `harness` 列，不会传给 agent。 |
 
 每个 dataset item 会被处理为：
 

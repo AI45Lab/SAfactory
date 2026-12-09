@@ -159,6 +159,7 @@ environments:
 | `dataset_load_mode` | no | `eager` by default. `parquet_row_ref` stores lightweight row references for parquet files. |
 | `dataset_columns` | no | Optional parquet column allowlist. With `parquet_row_ref`, only these columns are materialized for the runtime. |
 | `env_params` | no | Public parameters passed to the runtime in `SimulationStartRequest.env_params`. |
+| `harness` | no | Harness label for this block (e.g. `codex`). Written to each trajectory row's `harness` column; never sent to the agent. |
 
 For each dataset item, Safactory sets:
 
