@@ -19,7 +19,7 @@ class _UpsertRequest:
 
 
 class SessionStepUpsertBatcher:
-    """Serialize complete-row upserts and acknowledge them after persistence."""
+    """Serialize session-step upserts and patches, acknowledging actual writer results."""
 
     def __init__(
         self,
@@ -28,10 +28,12 @@ class SessionStepUpsertBatcher:
         flush_interval: float = 10.0,
         batch_size: int = 100,
         queue_size: int = 1000,
+        merge_patches: bool = False,
     ) -> None:
         self._writer = writer
         self._flush_interval = max(0.0, float(flush_interval))
         self._batch_size = max(1, int(batch_size))
+        self._merge_patches = merge_patches
         self._queue: asyncio.Queue[_UpsertRequest | object] = asyncio.Queue(
             maxsize=max(1, int(queue_size)),
         )
@@ -103,15 +105,21 @@ class SessionStepUpsertBatcher:
                 return
 
     async def _flush(self, requests: List[_UpsertRequest]) -> None:
-        # Complete rows use last-enqueued-wins semantics for duplicate keys.
+        # Complete rows use the latest value; partial patches merge fields in order.
         rows_by_key: Dict[tuple[str, str], Dict[str, Any]] = {}
         for request in requests:
             for row in request.rows:
                 key = (str(row["job_id"]), str(row["record_id"]))
-                rows_by_key[key] = row
+                if self._merge_patches:
+                    rows_by_key.setdefault(key, {}).update(row)
+                else:
+                    rows_by_key[key] = row
 
         try:
-            await self._writer(list(rows_by_key.values()))
+            written_ids = {
+                str(record_id)
+                for record_id in await self._writer(list(rows_by_key.values()))
+            }
         except Exception as exc:
             log.exception(
                 "Session-step batch upsert failed: requests=%d rows=%d",
@@ -128,4 +136,5 @@ class SessionStepUpsertBatcher:
                 request.future.set_result([
                     str(row["record_id"])
                     for row in request.rows
+                    if str(row["record_id"]) in written_ids
                 ])

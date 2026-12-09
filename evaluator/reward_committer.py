@@ -368,22 +368,5 @@ async def _patch_persisted_row(
         "dataset_type": str(row.get("dataset_type") or "RL"),
         **updates,
     }
-    await data_manager.patch_session_step_rows([patch])
-    persisted = await data_manager.list_session_steps(
-        str(row.get("session_id") or ""),
-        job_id=job_id,
-        record_id=record_id,
-        columns=["record_id", *updates.keys()],
-        checkout_latest=True,
-    )
-    if len(persisted) != 1:
-        return 0
-    actual = persisted[0]
-    for field, expected in updates.items():
-        value = actual.get(field)
-        if field == "meta_json":
-            if _load_meta_json(value) != _load_meta_json(expected):
-                return 0
-        elif value != expected:
-            return 0
-    return 1
+    persisted_ids = await data_manager.patch_session_step_rows([patch])
+    return int(record_id in {str(value) for value in persisted_ids})

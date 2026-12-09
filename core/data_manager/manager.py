@@ -51,12 +51,24 @@ class DataManager:
             log.error("%s Original Error: %s", error_msg, e)
             raise RuntimeError(error_msg) from e
 
+        batcher_options = {
+            "batch_size": upsert_batch_size,
+            "flush_interval": upsert_flush_interval,
+            "queue_size": upsert_queue_size,
+        }
         self._upsert_batcher = (
             SessionStepUpsertBatcher(
                 self._strategy.upsert_session_step_rows,
-                batch_size=upsert_batch_size,
-                flush_interval=upsert_flush_interval,
-                queue_size=upsert_queue_size,
+                **batcher_options,
+            )
+            if enable_upsert_batching
+            else None
+        )
+        self._patch_batcher = (
+            SessionStepUpsertBatcher(
+                self._strategy.patch_session_step_rows,
+                merge_patches=True,
+                **batcher_options,
             )
             if enable_upsert_batching
             else None
@@ -408,6 +420,8 @@ class DataManager:
             if "meta_json" in item:
                 item["meta_json"] = _metadata_object(item["meta_json"])
             normalized.append(item)
+        if self._patch_batcher is not None:
+            return await self._patch_batcher.submit(normalized)
         return await self._strategy.patch_session_step_rows(normalized)
 
     async def mark_records_completed(self, record_ids: List[str]) -> int:
@@ -547,10 +561,14 @@ class DataManager:
         )
 
     async def close(self) -> None:
-        """Close the storage strategy"""
+        """Drain session-step writers before closing the storage strategy."""
         try:
-            if self._upsert_batcher is not None:
-                await self._upsert_batcher.close()
+            try:
+                if self._upsert_batcher is not None:
+                    await self._upsert_batcher.close()
+            finally:
+                if self._patch_batcher is not None:
+                    await self._patch_batcher.close()
         finally:
             await self._strategy.close()
     
