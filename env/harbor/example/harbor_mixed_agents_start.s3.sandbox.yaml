@@ -1,0 +1,77 @@
+# Harbor start config 示例 -- 一个 job 混跑多个 agent harness
+# 配套：harbor_mixed_agents_config.s3.sandbox.yaml
+#
+# 与单 harness start config 的差别：
+#   - embedded_files 投递用到的每一份 job 模板；
+#   - 混 codex 时还要投递它的模型目录 JSON（模板挂到 /opt/safactory-codex-config），
+#     否则 codex 会退回内置模型目录，模板里的 model_catalog_json 指不到文件；
+#   - resource 取所有 harness 的最大值（claude-code / opencode 是 8c32G，codex 4c8G）。
+#
+# 控制面、Gateway 地址、网络策略、S3 profile 在 --sandbox-config 的全局配置里；
+# 本文件的 sandbox 段不能写 network（launcher 会拒绝）。
+agent_name: harbor
+
+container:
+  workdir: /work
+  runner_entrypoint:
+    source: ./runner.py
+    target: /work/safactory/runner.py
+    command: /opt/harbor-env/bin/python /work/safactory/runner.py
+  result_mode: json
+  env:
+    HARBOR_TELEMETRY: "0"
+    PYTHONDONTWRITEBYTECODE: "1"
+    PYTHONUNBUFFERED: "1"
+    SAFACTORY_DOCKER_MODE: sandbox
+    DOCKER_HOST: unix:///var/run/docker.sock
+    NO_PROXY: 127.0.0.1,localhost,10.0.0.0/8,100.96.0.0/12,172.16.0.0/12,192.168.0.0/16,.pjlab.org.cn,.pjh-service.org.cn
+    no_proxy: 127.0.0.1,localhost,10.0.0.0/8,100.96.0.0/12,172.16.0.0/12,192.168.0.0/16,.pjlab.org.cn,.pjh-service.org.cn
+
+sandbox:
+  embedded_files:
+    - source: ./input_bundle.py
+      target: /opt/safactory-harbor/input_bundle.py
+    # 每个 harness 的模板都要投递，target 与 config 里各块的 harbor_template 一致。
+    - source: ./templates/harbor_claudecode_job.s3.sandbox.yaml
+      target: /opt/safactory-harbor/templates/harbor_claudecode_job.s3.sandbox.yaml
+    - source: ./templates/harbor_codex_job.s3.sandbox.yaml
+      target: /opt/safactory-harbor/templates/harbor_codex_job.s3.sandbox.yaml
+    # 混 opencode 时一并投递（config 里该块默认注释掉）。
+    - source: ./templates/harbor_opencode_job.s3.sandbox.yaml
+      target: /opt/safactory-harbor/templates/harbor_opencode_job.s3.sandbox.yaml
+    # codex 的模型目录 JSON；不混 codex 时删掉这一条。
+    - source: ./templates/codex/models.json
+      target: /opt/safactory-harbor/codex-config/models.json
+  command_port: 44772
+  idle_entrypoint:
+    - tail
+    - -f
+    - /dev/null
+  # 取所有 harness 的最大值。
+  resource:
+    cpu: "8"
+    memory: 32Gi
+  extensions:
+    project: ailab-evobox
+    runtimeClassName: sysbox-runc
+  # >= launcher --agent-start-timeout-s + grace（22800 + 120）。
+  command_timeout_s: 23100
+  # lifecycle_minutes * 60 >= command_timeout_s + 600（23700 s = 395 min）；上限 1440。
+  lifecycle_minutes: 400
+  cleanup_on_finish: true
+
+  # 一个 bin 目录必须同时提供三个 agent 二进制（理由见 config 文件顶部），
+  # 所以这里不写 bundle_volumes：所有块共用同一组默认 subPath。
+  volumes:
+    - name: project-default-afs
+      subPath: harbor_delivery/bin
+      mountPath: /work/safactory/harbor-bundle/bin
+      readOnly: true
+    - name: project-default-afs
+      subPath: harbor_delivery/shared-images
+      mountPath: /work/safactory/harbor-bundle/shared-images
+      readOnly: true
+    - name: project-default-afs
+      subPath: results
+      mountPath: /sandbox-data/results
+      readOnly: false
