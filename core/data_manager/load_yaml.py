@@ -243,6 +243,7 @@ def load_yaml_configs(yaml_path: str) -> List[Dict]:
 
         env_name = env["env_name"]
         env_num = env.get("env_num", 1)
+        harness = str(env.get("harness") or "").strip()
         # 获取基础 env_params (深拷贝防止引用污染)
         base_params = env.get("env_params", {}).copy()
         
@@ -287,6 +288,7 @@ def load_yaml_configs(yaml_path: str) -> List[Dict]:
                     "dataset_name": dataset_name,
                     "dataset_load_mode": dataset_load_mode,
                     "dataset_columns": dataset_columns,
+                    **({"harness": harness} if harness else {}),
                 }
 
                 # 构造最终配置对象
@@ -308,6 +310,7 @@ def load_yaml_configs(yaml_path: str) -> List[Dict]:
                 "dataset_name": dataset_name,
                 "dataset_load_mode": dataset_load_mode,
                 "dataset_columns": dataset_columns,
+                **({"harness": harness} if harness else {}),
             }
             config = {
                 "env_name": env_name,

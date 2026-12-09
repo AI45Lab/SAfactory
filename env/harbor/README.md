@@ -481,3 +481,10 @@ agent 身份完全由 job 模板决定（`agents[0].name`），所以混 harness
 - [example/harbor_mixed_agents_config.s3.sandbox.yaml](example/harbor_mixed_agents_config.s3.sandbox.yaml)
   + [example/harbor_mixed_agents_start.s3.sandbox.yaml](example/harbor_mixed_agents_start.s3.sandbox.yaml)
   —— claude-code 与 codex 混跑；opencode 块默认注释，原因见文件内说明。
+
+### 12.1 按块标记 harness
+
+混跑时 `job_id` 只有一个。要区分各块产出，在每个 environment 块写 `harness`（取模板的
+`agents[0].name`，如 `claude-code` / `codex` / `opencode`），该值会写进每条轨迹行的 `harness`
+列，可直接 `WHERE harness = 'codex'` 过滤；不写则为 NULL。`tags` 和 SDK 统计看板仍按
+`job_id` 前几段计算，不读这一列。
