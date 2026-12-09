@@ -452,3 +452,32 @@ launcher 会在创建 Sandbox 前直接报错，而不是回落到 start config 
 每条 dataset 记录展开后都有自己的 config 序号，`group_id` 由
 `env_name + config 序号 + task_idx` 生成，因此不同数据集里相同 `task_idx` 的任务不会在
 `--stop-after-success-score` 下互相提前结束。
+
+可直接复制的例子：
+
+- [example/harbor_mixed_datasets_config.s3.sandbox.yaml](example/harbor_mixed_datasets_config.s3.sandbox.yaml)
+  + [example/harbor_mixed_datasets_start.s3.sandbox.yaml](example/harbor_mixed_datasets_start.s3.sandbox.yaml)
+  —— 两个 S3 交付混跑，每个块用自己的 `bundle_volumes` 和 job 模板。
+
+## 12. 一个 job 混跑多个 agent harness
+
+agent 身份完全由 job 模板决定（`agents[0].name`），所以混 harness 和混数据集用的是同一个
+机制：每块写自己的 `env_params.harbor_template`。三份模板的 verifier 和 build 超时倍数
+当前一致，换 harness 不需要改这两段。
+
+两个硬性前提：
+
+1. `<bundle_root>/bin` 是**单个**挂载点，三个二进制必须同时放在同一个 bin 目录里，且版本与
+   各自模板的 `agents[0].kwargs.version` 一致（claude `2.1.287`、codex `0.147.0`、
+   opencode `1.19.5`）。因此混 harness 不需要 `bundle_volumes`。版本不一致时 Harbor 会联网
+   安装 CLI，Sandbox 无公网则 `agent_setup` 失败。
+2. 三份模板的 `agents[0].model_name` 必须完全一致。收尾按 `--llm-model` 过滤轨迹行，而轨迹
+   行的 `llm_model` 取自模板里的 `model_name`；两者字符串不等时该 episode 的轨迹行不会被标记
+   `is_session_completed`，RL 取数（`is_terminal AND is_session_completed`）会静默漏掉它。
+   `--llm-model` 是 job 级参数，一个 job 一个值，所以要求的是**同一模型、不同 harness**。
+
+可直接复制的例子：
+
+- [example/harbor_mixed_agents_config.s3.sandbox.yaml](example/harbor_mixed_agents_config.s3.sandbox.yaml)
+  + [example/harbor_mixed_agents_start.s3.sandbox.yaml](example/harbor_mixed_agents_start.s3.sandbox.yaml)
+  —— claude-code 与 codex 混跑；opencode 块默认注释，原因见文件内说明。
