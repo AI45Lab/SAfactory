@@ -11,7 +11,9 @@ from itertools import chain
 from pathlib import Path
 from typing import Any, Dict, List, Set, Union
 
+from core.runtime_metadata import session_sub_job_id
 from .load_yaml import DATASET_BLOCK_END, load_yaml_configs
+from .shard_plan import JobShardPlan
 
 log = logging.getLogger("yaml_aggregator")
 
@@ -133,22 +135,46 @@ async def sync_configs_to_db(
     rebuild_table: bool = False,
     resume: bool = False,
     repeat_dataset_sequence: bool = False,
+    sub_job_size: int | None = None,
+    shard_plan: JobShardPlan | None = None,
 ) -> List[Dict[str, Any]]:
     """Synchronize configs without leaking a connection or backend client."""
     if storage_type not in {"sqlite", "cloud"}:
         raise ValueError(f"Unknown storage type: {storage_type}")
     if rebuild_table and resume:
         raise ValueError("--rebuild-table and --resume cannot be used together")
+    if sub_job_size is not None and (storage_type != "cloud" or sub_job_size < 1 or shard_plan is None):
+        raise ValueError("--sub-job-size requires a positive target and a Cloud shard plan")
 
     job_id = str(data_manager.job_id or "").strip()
     if resume and not job_id:
         raise ValueError("resume requires an explicit job_id")
+    if shard_plan is not None:
+        # Serialize legacy and split launchers for the same parent before either
+        # can observe an empty registry. The ordinary path publishes no manifest.
+        shard_plan.acquire()
     await data_manager.init()
     set_job_db_processing_done(job_id, False)
     try:
         existing = await data_manager.list_environment_refs(job_id=job_id, limit=1)
+        persisted = shard_plan is not None and shard_plan.exists
+        if shard_plan is not None and not persisted and shard_plan.path.with_suffix(".ready").exists():
+            raise RuntimeError(f"missing SAfactory shard plan for registered job {job_id!r}")
+        if persisted and not resume:
+            raise RuntimeError(f"sharded job {job_id!r} already exists; use --resume or a new job ID")
+        if storage_type == "cloud" and (resume or rebuild_table) and existing and not persisted:
+            if await data_manager.get_sub_job_ids(job_id) is not None:
+                raise RuntimeError(f"missing SAfactory shard plan for {job_id!r}; cannot resume or rebuild")
+            # Every split environment also carries its own persisted binding. Detect
+            # loss of both the manifest and the SDK registration before legacy cleanup.
+            sample = await data_manager.list_environment_rows(job_id=job_id, env_id=existing[0]["env_id"], limit=1)
+            if len(sample) != 1 or session_sub_job_id(sample[0].get("env_params")):
+                raise RuntimeError(f"cannot verify an unsplit environment for {job_id!r}")
         if resume:
-            if not existing:
+            if persisted:
+                await shard_plan.register(data_manager, rows=None, target=sub_job_size,
+                                          batch_size=max(1, int(followup_submit_batch)))
+            elif not existing:
                 raise RuntimeError(
                     f"cannot resume job_id={job_id!r}: no existing environment rows found"
                 )
@@ -172,14 +198,19 @@ async def sync_configs_to_db(
                 f"job_id={job_id!r} already exists; use --resume to continue it "
                 "or --rebuild-table to start it over"
             )
-        if existing:
-            await data_manager.delete_job_rows(job_id)
-
         rows = _expand_environment_rows(
             job_id, yaml_configs, repeat_dataset_sequence=repeat_dataset_sequence
         )
         startup_count = max(0, int(startup_submit_count))
         followup_batch = max(1, int(followup_submit_batch))
+        if sub_job_size is not None and len(rows) > sub_job_size:
+            if existing:
+                raise RuntimeError("sharding requires a new job ID; cannot repartition an existing job")
+            await shard_plan.register(data_manager, rows=rows, target=sub_job_size, batch_size=followup_batch)
+            set_job_db_processing_done(job_id, True)
+            return []
+        if existing:
+            await data_manager.delete_job_rows(job_id)
         first_batch = rows[:startup_count]
         if first_batch:
             await data_manager.insert_environment_rows(first_batch)

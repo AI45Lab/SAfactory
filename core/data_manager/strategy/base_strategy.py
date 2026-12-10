@@ -71,6 +71,13 @@ class StorageStrategy(ABC):
         """Clear backend-local session caches without changing persisted rows."""
         return 0
 
+    async def get_sub_job_ids(self, job_id: str) -> Optional[List[str]]:
+        """Return the registered landing shards, if this backend uses them."""
+        return None
+
+    async def assert_landing_empty(self, job_id: str, sub_job_ids: List[str]) -> None:
+        raise NotImplementedError("landing shard registration requires Cloud storage")
+
     @abstractmethod
     async def list_environment_rows(self, query: EnvironmentQuery) -> List[Dict[str, Any]]:
         """List environment rows using backend-neutral filters."""

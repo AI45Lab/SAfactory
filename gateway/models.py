@@ -7,6 +7,24 @@ from typing import Any
 
 
 @dataclass
+class SessionWrites:
+    """Shared by the binding and its per-request metadata snapshots."""
+
+    acknowledged: int = 0
+    failed: bool = False
+    last_success: dict[str, tuple[int, str]] = field(default_factory=dict)
+    pending: set[asyncio.Task[None]] = field(default_factory=set)
+
+    def acknowledge(self, record: GatewayTelemetryRecord, record_id: str) -> None:
+        self.acknowledged += 1
+        if record.status_code == 200 and not record.synthetic_stop and record.event_type == "gateway_inference":
+            candidate = (record.seq_id, record_id)
+            previous = self.last_success.get(record.requested_model)
+            if previous is None or candidate > previous:
+                self.last_success[record.requested_model] = candidate
+
+
+@dataclass
 class GatewaySessionBinding:
     session_id: str
     model: str
@@ -36,6 +54,29 @@ class GatewaySessionBinding:
     dataset: Any = None
     environment_checked: bool = False
     environment_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
+    sub_job_id: str | None = None
+    registration_checked: bool = False
+    writes: SessionWrites = field(default_factory=SessionWrites, repr=False, compare=False)
+
+    @property
+    def all_steps_persisted(self) -> bool:
+        return not self.writes.failed and self.writes.acknowledged == self.llm_step_count
+
+    def write_receipt(self, model: str) -> dict[str, Any]:
+        target = None
+        state = "unknown"
+        if (self.sub_job_id and self.environment_checked and self.status == "closed" and self.close_drained
+                and self.close_completion_mode != "abort" and self.close_telemetry_status == "flushed"
+                and self.all_steps_persisted):
+            target = self.writes.last_success.get(model)
+            state = "found" if target else "none"
+        return {
+            "job_id": self.job_id, "session_id": self.session_id, "sub_job_id": self.sub_job_id,
+            "model": model, "target_state": state,
+            "closed_at": int(self.closed_at.timestamp()) if self.closed_at else None,
+            "step_id": target[0] if target else None,
+            "record_id": target[1] if target else None,
+        }
 
     def close(self, reason: str, closed_at: datetime) -> None:
         self.status = "closed"
@@ -43,8 +84,12 @@ class GatewaySessionBinding:
         self.close_reason = reason
         self.last_seen_at = closed_at
 
-    def begin_close(self, reason: str, completion_mode: str, started_at: datetime) -> bool:
-        if self.status != "active":
+    def begin_close(self, reason: str, completion_mode: str, started_at: datetime, *, retry_abort: bool = False) -> bool:
+        retry_drain = (
+            retry_abort and completion_mode == "abort" and self.status == "closed"
+            and (self.close_completion_mode != "abort" or self.close_drained is not True)
+        )
+        if self.status != "active" and not retry_drain:
             return False
         self.status = "closing"
         self.close_reason = reason

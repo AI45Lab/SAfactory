@@ -14,6 +14,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from core.perf_trace import PerfTrace
+from core.runtime_metadata import pending_env_digest
 from gateway.admission_control import AdmissionController, AdmissionRejected
 from gateway.config import GatewayConfig, load_gateway_config
 from gateway.inference_forwarder import (
@@ -710,7 +711,12 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
     async def session_ownership_error(_request: Request, exc: SessionResolutionError) -> JSONResponse:
         return JSONResponse({"detail": str(exc)}, status_code=409)
 
-    async def get_session_status(job_id: str, session_id: str) -> Response:
+    def verify_gateway_owner(expected: str | None) -> None:
+        if expected is not None and expected != getattr(app.state.gateway_storage, "owner_id", None):
+            raise HTTPException(status_code=409, detail="split session belongs to another Gateway instance")
+
+    async def get_session_status(job_id: str, session_id: str, gateway_owner_id: str | None = None) -> Response:
+        verify_gateway_owner(gateway_owner_id)
         resolver: SessionResolver = app.state.gateway_resolver
         status = await resolver.get_status(session_id, job_id=job_id)
         if status is None:
@@ -722,14 +728,19 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
         telemetry: TelemetryRecorder = app.state.gateway_telemetry
         reason = "gateway_close"
         completion_mode = "complete"
+        model = ""
+        expected_owner = None
         try:
             body = await request.json()
             if isinstance(body, dict):
                 if body.get("reason"):
                     reason = str(body["reason"])
                 completion_mode = str(body.get("completion_mode") or completion_mode).strip().lower()
+                model = str(body.get("model") or "").strip()
+                expected_owner = body.get("gateway_owner_id")
         except Exception:
             pass
+        verify_gateway_owner(expected_owner)
         if completion_mode not in {"complete", "seal", "abort"}:
             raise HTTPException(
                 status_code=400,
@@ -740,6 +751,7 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
             reason=reason,
             completion_mode=completion_mode,
             job_id=job_id,
+            retry_abort=expected_owner is not None,
         )
         log.info(
             "Gateway session close requested: session_id=%s reason=%s completion_mode=%s started=%s status=%s",
@@ -755,6 +767,7 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
                     binding=binding,
                     resolver=resolver,
                     telemetry=telemetry,
+                    storage=app.state.gateway_storage,
                     cfg=cfg,
                 ),
                 name=f"gateway-session-close-{session_id}",
@@ -790,6 +803,9 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
                 "drained": binding.close_drained,
                 "telemetry_status": binding.close_telemetry_status or "flushed",
                 "completion_mode": binding.close_completion_mode or completion_mode,
+                **({"job_id": job_id, "sub_job_id": binding.sub_job_id,
+                    "gateway_owner_id": app.state.gateway_storage.owner_id} if binding.sub_job_id else {}),
+                **(binding.write_receipt(model) if model else {}),
             }
         )
 
@@ -798,10 +814,29 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
         telemetry: TelemetryRecorder = app.state.gateway_telemetry
         return {"step_id": await telemetry.latest_success_step_id(session_id, model, job_id=job_id)}
 
-    async def clear_session_state(job_id: str, session_ids: list[str]) -> dict[str, int]:
+    async def clear_session_state(
+        job_id: str, session_ids: list[str], *, require_sealed: bool = False,
+    ) -> dict[str, int]:
         resolver: SessionResolver = app.state.gateway_resolver
         telemetry: TelemetryRecorder = app.state.gateway_telemetry
         storage: GatewayStorage = app.state.gateway_storage
+        for session_id in session_ids:
+            status = await resolver.get_status(session_id, job_id=job_id)
+            if status and (require_sealed or status.get("sub_job_id")):
+                recovery = require_sealed and status["close_completion_mode"] == "abort" and status.get("sub_job_id")
+                flushed = status["close_telemetry_status"] == "flushed"
+                failed_but_stopped = recovery and status["close_telemetry_status"] == "failed"
+                if status["status"] != "closed" or status["close_drained"] is not True or not (flushed or failed_but_stopped):
+                    raise HTTPException(status_code=409, detail="split session has not been sealed and drained")
+        close_tasks: dict[tuple[str, str], asyncio.Task[None]] = app.state.gateway_session_close_tasks
+        cancelled = [
+            close_tasks.pop((job_id, sid))
+            for sid in session_ids if (job_id, sid) in close_tasks
+        ]
+        for task in cancelled:
+            task.cancel()
+        if cancelled:
+            await asyncio.gather(*cancelled, return_exceptions=True)
         telemetry_removed = await telemetry.clear_session_cache(session_ids, job_id=job_id)
         clear_storage = getattr(storage, "clear_session_cache", None)
         storage_removed = await clear_storage(session_ids, job_id=job_id) if callable(clear_storage) else 0
@@ -812,7 +847,8 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
             "storage": storage_removed,
         }
 
-    async def clean_session(job_id: str, session_id: str) -> Response:
+    async def clean_session(job_id: str, session_id: str, gateway_owner_id: str | None = None) -> Response:
+        verify_gateway_owner(gateway_owner_id)
         resolver: SessionResolver = app.state.gateway_resolver
         status = await resolver.get_status(session_id, job_id=job_id)
         if status is not None and (
@@ -821,11 +857,12 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
             or int(status.get("active_stream_count") or 0) > 0
         ):
             raise HTTPException(status_code=409, detail="session is not ready to clean")
-        removed = await clear_session_state(job_id, [session_id])
+        removed = await clear_session_state(job_id, [session_id], require_sealed=gateway_owner_id is not None)
         log.info("Gateway session cleaned: session_id=%s removed=%s", session_id, removed)
         return JSONResponse({"session_id": session_id, "status": "cleaned", "removed": removed})
 
     async def clear_session_cache(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        verify_gateway_owner(payload.get("gateway_owner_id"))
         raw_session_ids = payload.get("session_ids")
         if not isinstance(raw_session_ids, list):
             raise HTTPException(status_code=400, detail="session_ids must be a non-empty list")
@@ -838,16 +875,7 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
             raise HTTPException(status_code=400, detail="session_ids must be a non-empty list")
 
         await app.state.gateway_resolver.validate_session_jobs(session_ids, job_id)
-        close_tasks: dict[tuple[str, str], asyncio.Task[None]] = app.state.gateway_session_close_tasks
-        cancelled = [
-            close_tasks.pop((job_id, sid))
-            for sid in session_ids if (job_id, sid) in close_tasks
-        ]
-        for task in cancelled:
-            task.cancel()
-        if cancelled:
-            await asyncio.gather(*cancelled, return_exceptions=True)
-        removed = await clear_session_state(job_id, session_ids)
+        removed = await clear_session_state(job_id, session_ids, require_sealed="gateway_owner_id" in payload)
         log.info("Gateway session cache cleared: sessions=%d removed=%s", len(session_ids), removed)
         return {
             "session_ids": session_ids,
@@ -855,8 +883,15 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
             "removed_by_component": removed,
         }
 
-    async def get_environment_row_count(job_id: str) -> dict[str, Any]:
+    async def get_environment_row_count(job_id: str, gateway_owner_id: str | None = None) -> dict[str, Any]:
         storage: GatewayStorage = app.state.gateway_storage
+        if gateway_owner_id is not None:
+            verify_gateway_owner(gateway_owner_id)
+            pending = await storage.pending_environment_refs(job_id)
+            return {
+                "job_id": job_id, "gateway_owner_id": storage.owner_id, "row_count": len(pending),
+                "pending_env_digest": pending_env_digest(row["env_id"] for row in pending),
+            }
         row_count = await storage.count_environment_rows(job_id)
         return {"job_id": job_id, "row_count": row_count}
 
@@ -928,6 +963,7 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
             {
                 "status": "ready",
                 "storage_type": cfg.storage_type,
+                "gateway_owner_id": getattr(app.state.gateway_storage, "owner_id", None),
                 "storage_config": _ready_storage_config(cfg),
                 "max_steps": cfg.max_steps,
             }
@@ -1775,19 +1811,26 @@ async def _finalize_session_close(
     binding: GatewaySessionBinding,
     resolver: SessionResolver,
     telemetry: TelemetryRecorder,
+    storage: GatewayStorage | None = None,
     cfg: GatewayConfig,
 ) -> None:
     drained = False
     telemetry_status = "timeout"
 
     async def finalize() -> bool:
+        if storage is not None and cfg.storage_type == "cloud":
+            # Also validate a close before the first LLM call. Only the assigned
+            # instance can certify that this session genuinely had no events.
+            await storage.bind_session_environment(binding)
         session_drained = True
-        if cfg.close_mode == "soft_close":
+        if cfg.close_mode == "soft_close" or binding.sub_job_id:
             session_drained = await _wait_for_session_drain(
                 binding,
                 cfg.session_close_timeout_s,
             )
         await telemetry.wait_for_session_flush(binding)
+        if binding.sub_job_id and binding.writes.pending:
+            await asyncio.gather(*(asyncio.shield(task) for task in binding.writes.pending), return_exceptions=True)
         return session_drained
 
     try:
@@ -1796,6 +1839,8 @@ async def _finalize_session_close(
             timeout=max(0.001, float(cfg.session_close_timeout_s)),
         )
         telemetry_status = "flushed" if drained else "timeout"
+        if binding.sub_job_id and not binding.all_steps_persisted:
+            telemetry_status = "failed"
     except asyncio.TimeoutError:
         log.warning(
             "Gateway session close timed out: session_id=%s timeout_s=%.1f",
@@ -1805,6 +1850,7 @@ async def _finalize_session_close(
     except asyncio.CancelledError:
         raise
     except Exception:
+        telemetry_status = "failed"
         log.exception("Gateway session close finalization failed: session_id=%s", binding.session_id)
     finally:
         await resolver.finish_close_session(

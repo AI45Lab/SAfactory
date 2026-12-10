@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
+from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote, urlsplit
@@ -11,6 +13,7 @@ from urllib.parse import quote, urlsplit
 import requests
 
 from core.data_manager.manager import DataManager
+from core.data_manager.shard_plan import JobShardPlan
 from core.data_manager.yaml_aggregator import (
     all_env_yaml_load,
     delete_resume_session_steps,
@@ -19,11 +22,13 @@ from core.data_manager.yaml_aggregator import (
     wait_for_pending_inserts,
 )
 from core.perf_trace import PerfTrace
+from core.runtime_metadata import pending_env_digest
 from evaluator.factory import build_evaluation_service
 from evaluator.gateway_client import GatewayClient
 from evaluator.reward_committer import RewardCommitter
 from evaluator.service import EvaluationService
 from .agent_start_client import AgentStartClient
+from .episode_common import safe_path_part
 from .manager import AgentPoolManager
 from .resume_cleanup import (
     cleanup_resume_artifacts,
@@ -59,6 +64,9 @@ class SimulationFlow:
         self.evaluation_service: Optional[EvaluationService] = None
         self.reward_committer: Optional[RewardCommitter] = None
         self._resume_session_ids: List[str] = []
+        self._shard_plan: JobShardPlan | None = None
+        self._expected_gateway_rows: dict[str, Any] | None = None
+        self._empty_run_status: str | None = None
         self._shutdown_started = False
 
     async def run(self) -> SimulationRunSummary:
@@ -77,6 +85,9 @@ class SimulationFlow:
         try:
             with trace.span("prepare_storage"):
                 await self.prepare_storage()
+            if self._empty_run_status:
+                trace.emit_summary(status=self._empty_run_status, total_episodes=0)
+                return SimulationRunSummary(self.cfg.job_id, self._empty_run_status, 0, 0, 0, 0, False)
             with trace.span("check_gateway_ready"):
                 await self.check_gateway_ready()
             if self.cfg.resume:
@@ -117,6 +128,9 @@ class SimulationFlow:
         if self.cfg.storage_type == "sqlite":
             storage_config["db_url"] = self.cfg.db_url
         else:
+            root = Path(os.environ.get("SAFACTORY_RESULTS_ROOT") or self.cfg.resume_clean_files_root or "results")
+            path = root.expanduser() / safe_path_part(self.cfg.job_id) / "shard-plan.json"
+            self._shard_plan = JobShardPlan(path, self.cfg.job_id, self._read_gateway_owner)
             storage_config.update({
                 "confirm_cloud_delete_job_id": self.cfg.confirm_cloud_delete_job_id,
                 "confirm_production": self.cfg.confirm_production,
@@ -136,6 +150,8 @@ class SimulationFlow:
             )
             yaml_config_list = expand_rl_group_size(yaml_config_list, self.cfg.rl_group_size)
             yaml_config_list = expand_rl_epoch(yaml_config_list, self.cfg.rl_epoch)
+            if getattr(self.cfg, "sub_job_size", None) is not None and not yaml_config_list:
+                self._empty_run_status = "failed_no_episodes"
 
         resume_environments = await sync_configs_to_db(
             self.data_manager,
@@ -146,10 +162,37 @@ class SimulationFlow:
             rebuild_table=self.cfg.rebuild_table,
             resume=self.cfg.resume,
             repeat_dataset_sequence=getattr(self.cfg, "repeat_dataset_sequence", False),
+            sub_job_size=getattr(self.cfg, "sub_job_size", None),
+            shard_plan=self._shard_plan,
         )
         self.manager_cfg = build_manager_runtime_config(self.cfg)
+        if self.cfg.resume and not resume_environments:
+            self._empty_run_status = "completed"
+            return
+        split_plan = self._shard_plan if self._shard_plan and self._shard_plan.active else None
+        if split_plan:
+            if self.cfg.resume:
+                scheduled = [row["env_id"] for row in resume_environments]
+                if split_plan.previously_ready and not self.cfg.resume_workers_stopped:
+                    raise RuntimeError("stop the previous launcher and runners before --resume-workers-stopped; "
+                                       "when replacing the Gateway also isolate the old owner and its in-flight writes")
+                owner = await self._read_gateway_owner()
+            else:
+                scheduled = list(split_plan.bindings)
+                owners = {binding[1] for binding in split_plan.bindings.values()}
+                if len(owners) != 1:
+                    raise RuntimeError("pending sessions do not have a single Gateway owner")
+                owner = owners.pop()
+            self._expected_gateway_rows = {
+                "job_id": self.cfg.job_id, "gateway_owner_id": owner,
+                "row_count": len(scheduled), "pending_env_digest": pending_env_digest(scheduled),
+            }
+            if not self.cfg.resume:
+                return
+            # Reject a wrong deployment before deleting any old landing rows or files.
+            await self.wait_gateway_environment_rows()
         cleanup_environments = resume_environments
-        if self.cfg.resume and self.cfg.mode == "rjob":
+        if self.cfg.resume and self.cfg.mode == "rjob" and (not split_plan or split_plan.previously_ready):
             cleanup_environments = select_generated_resume_environments(
                 job_id=self.cfg.job_id,
                 results_root=Path(self.cfg.resume_clean_files_root),
@@ -163,6 +206,9 @@ class SimulationFlow:
                 results_root=Path(self.cfg.resume_clean_files_root),
                 environment_rows=cleanup_environments,
             )
+        if split_plan:
+            await self._reset_split_sessions(resume_environments, owner)
+            return
         self._resume_session_ids = list(dict.fromkeys(
             str(row.get("env_id") or "").strip()
             for row in cleanup_environments
@@ -183,6 +229,49 @@ class SimulationFlow:
             self.cfg.startup_submit_count,
             self.cfg.followup_submit_batch,
         )
+
+    async def _read_gateway_owner(self) -> str:
+        ready_url = self._gateway_origin() + "/readyz"
+        response = await asyncio.to_thread(requests.get, ready_url, timeout=5.0)
+        response.raise_for_status()
+        payload = response.json()
+        owner = payload.get("gateway_owner_id")
+        if payload.get("storage_type") != "cloud" or not isinstance(owner, str) or not owner.strip():
+            raise RuntimeError("split jobs require a Cloud Gateway reporting gateway_owner_id")
+        return owner
+
+    async def _reset_split_sessions(self, unfinished: list[dict[str, Any]], owner: str) -> None:
+        """Fence previous execution, clean persisted steps, then change ownership if needed."""
+        plan = self._shard_plan
+        manager = self.data_manager
+        assert plan is not None and manager is not None
+        sessions = [row["env_id"] for row in unfinished]
+        by_shard: dict[str, list[str]] = defaultdict(list)
+        for sid in sessions:
+            by_shard[plan.bindings[sid][0]].append(sid)
+        if plan.previously_ready:
+            client = GatewayClient(gateway_base_url=self.cfg.gateway_base_url, job_id=self.cfg.job_id,
+                                   close_timeout_s=self.cfg.gateway_close_timeout_s)
+            try:
+                local_sessions = [sid for sid in sessions if plan.bindings[sid][1] == owner]
+                for start in range(0, len(local_sessions), 16):
+                    batch = local_sessions[start:start + 16]
+                    results = await asyncio.gather(
+                        *(_drain_split_session(client, sid, self.cfg.job_id, plan.bindings[sid][0], owner)
+                          for sid in batch),
+                        return_exceptions=True,
+                    )
+                    for result in results:
+                        if isinstance(result, BaseException):
+                            raise result
+                    await client.clear_session_cache(batch, gateway_owner_id=owner)
+            finally:
+                await client.aclose()
+            for shard, members in by_shard.items():
+                for start in range(0, len(members), 100):
+                    await manager.delete_session_step_rows(job_id=self.cfg.job_id, sub_job_id=shard,
+                                                           session_ids=members[start:start + 100])
+        await plan.rebind_owner(manager, sessions, owner)
 
     async def check_gateway_ready(self) -> None:
         ready_url = self._gateway_origin() + "/readyz"
@@ -210,6 +299,19 @@ class SimulationFlow:
         def _fetch_count() -> tuple[int, str]:
             response = requests.get(count_url, timeout=5.0)
             return response.status_code, response.text
+
+        if self._expected_gateway_rows is not None:
+            expected = self._expected_gateway_rows
+            count_url += "?gateway_owner_id=" + quote(expected["gateway_owner_id"], safe="")
+            status, body = await asyncio.to_thread(_fetch_count)
+            if status != 200:
+                raise RuntimeError(f"split Gateway environment check failed: status={status} body={body[:500]}")
+            payload = json.loads(body)
+            actual = {k: payload.get(k) for k in expected} if isinstance(payload, dict) else {}
+            if actual != expected:
+                raise RuntimeError(f"Gateway reports different pending session assignments: "
+                                   f"expected={expected}, actual={actual}")
+            return
 
         for attempt in range(1, _GATEWAY_ENV_ROW_MAX_ATTEMPTS + 1):
             try:
@@ -424,6 +526,8 @@ class SimulationFlow:
             except Exception:
                 log.exception("data manager close failed (ignored)")
 
+        if self._shard_plan is not None:
+            self._shard_plan.close()
         trace.emit_summary(status="complete")
 
     def _gateway_origin(self) -> str:
@@ -473,6 +577,18 @@ class SimulationFlow:
                 f"trajectory. gateway={gateway_db} launcher={launcher_db}. "
                 "Set gateway storage_config.db_url to the same value as launcher --db-path."
             )
+
+
+async def _drain_split_session(client: GatewayClient, session_id: str, job: str, shard: str, owner: str) -> None:
+    status = await client.get_session_status(session_id, gateway_owner_id=owner)
+    if status is None:
+        return
+    result = await client.close_session(session_id, reason="resume", completion_mode="abort", gateway_owner_id=owner)
+    expected = {"status": "closed", "completion_mode": "abort", "session_id": session_id,
+                "job_id": job, "sub_job_id": shard, "gateway_owner_id": owner}
+    if (any(result.get(key) != value for key, value in expected.items())
+            or result.get("drained") is not True or result.get("telemetry_status") not in {"failed", "flushed"}):
+        raise RuntimeError(f"Gateway did not confirm the original session is drained: {session_id}")
 
 
 def _normalize_sqlite_db_path(db_url: str) -> str:

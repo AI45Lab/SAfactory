@@ -407,43 +407,26 @@ class TelemetryRecorder:
 
         policy = self.cfg.telemetry_loss_policy
         if queue.full():
-            if policy == "drop_newest":
-                await self._drop("drop_newest")
+            if policy != "drop_oldest":
+                binding.writes.failed = True
+                await self._drop("fail_closed_queue_full" if policy == "fail_closed" else "drop_newest")
                 return
-            if policy == "drop_oldest":
-                try:
-                    queue.get_nowait()
-                    queue.task_done()
-                except asyncio.QueueEmpty:
-                    pass
-                await self._drop("drop_oldest")
-            elif policy == "fail_closed":
-                await self._drop("fail_closed_queue_full")
-                return
-
-        try:
+            discarded = queue.get_nowait()
+            queue.task_done()
+            if isinstance(discarded, _SessionFlushBarrier):
+                if not discarded.future.done():
+                    discarded.future.set_exception(RuntimeError("session flush barrier dropped"))
+            else:
+                discarded[0].writes.failed = True
             queue.put_nowait(item)
-            log.info(
-                "Gateway telemetry queued: event_type=%s request_id=%s session_id=%s seq_id=%s queued=%d",
-                record.event_type,
-                record.request_id,
-                record.session_id,
-                record.seq_id,
-                self.queue_depth(),
-            )
-        except asyncio.QueueFull:
-            if policy == "drop_oldest":
-                try:
-                    queue.get_nowait()
-                    queue.task_done()
-                    queue.put_nowait(item)
-                    await self._drop("drop_oldest")
-                    return
-                except asyncio.QueueEmpty:
-                    pass
-                except asyncio.QueueFull:
-                    pass
-            await self._drop("queue_full")
+            await self._drop("drop_oldest")
+            return
+
+        queue.put_nowait(item)
+        log.info(
+            "Gateway telemetry queued: event_type=%s request_id=%s session_id=%s seq_id=%s queued=%d",
+            record.event_type, record.request_id, record.session_id, record.seq_id, self.queue_depth(),
+        )
 
     def _queue_for_session(
         self,
@@ -527,7 +510,15 @@ class TelemetryRecorder:
         )
         try:
             with trace.span("storage_write_record", timeout_s=timeout_s):
-                await asyncio.wait_for(_write(), timeout=timeout_s)
+                if binding.sub_job_id:
+                    # A cancelled to_thread call can still commit. Keep it inside
+                    # the session's drain boundary until the SDK has finished.
+                    write_task = asyncio.create_task(_write())
+                    binding.writes.pending.add(write_task)
+                    write_task.add_done_callback(binding.writes.pending.discard)
+                    await asyncio.shield(write_task)
+                else:
+                    await asyncio.wait_for(_write(), timeout=timeout_s)
             trace.emit_summary(status="success")
         except asyncio.TimeoutError:
             trace.emit_summary(status="timeout", timeout_s=timeout_s)

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
+from evaluator.gateway_client import SessionCloseReceipt
+
 
 NON_TRAJECTORY_EVENT_TYPES = {
     "gateway_session_close",
@@ -18,10 +20,32 @@ async def complete_latest_session_step(
     session_id: str,
     job_id: str,
     llm_model: str | None = None,
+    receipt: SessionCloseReceipt | None = None,
 ) -> int:
+    shard = {"sub_job_id": receipt.sub_job_id} if receipt else {}
+    if receipt is not None and (receipt.job_id, receipt.session_id, receipt.model) != (
+        job_id, session_id, llm_model,
+    ):
+        raise ValueError("Gateway close receipt does not match the session to complete")
+    if receipt and receipt.target_state == "none":
+        return 0
+    if receipt and receipt.target_state == "found":
+        flags = {"is_session_completed": True, "is_terminal": True}
+        await data_manager.update_session_step_rows(
+            job_id=job_id, **shard, session_id=session_id,
+            record_id=receipt.record_id, updates=flags,
+        )
+        persisted = await data_manager.list_session_steps(
+            session_id, job_id=job_id, **shard, record_id=receipt.record_id,
+            columns=list(flags), checkout_latest=True,
+        )
+        if len(persisted) != 1 or not all(persisted[0].get(key) is True for key in flags):
+            raise RuntimeError(f"Cannot verify completion of session {session_id!r}")
+        return 1
     rows = await data_manager.list_session_steps(
         session_id,
         job_id=job_id,
+        **shard,
         checkout_latest=True,
     )
     candidates = [
@@ -38,6 +62,7 @@ async def complete_latest_session_step(
     ))
     return await data_manager.update_session_step_rows(
         job_id=job_id,
+        **shard,
         record_id=str(latest.get("record_id") or latest.get("id")),
         updates={"is_session_completed": True, "is_terminal": True},
     )

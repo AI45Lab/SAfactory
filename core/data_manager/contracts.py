@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -20,6 +21,7 @@ class SessionContext:
     start_time: float = 0.0
     message_history: List[Dict[str, Any]] = field(default_factory=list)
     is_session_completed: bool = False
+    sub_job_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -54,3 +56,17 @@ class SessionStepQuery:
     is_trainable: Optional[bool] = None
     checkout_latest: bool = False
     columns: tuple[str, ...] = ()
+    sub_job_id: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        if self.sub_job_id is not None and not (
+            self.job_id and (self.sub_job_id == self.job_id or self.sub_job_id.startswith(f"{self.job_id}#"))
+        ):
+            raise ValueError("a shard query requires the matching parent job_id")
+
+
+def gateway_record_id(
+    job_id: str, session_id: str, step_id: int, model: str, event_type: str = "gateway_inference",
+) -> str:
+    value = ":".join((job_id, session_id, str(step_id), model, event_type))
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, value))

@@ -4,11 +4,13 @@ import asyncio
 import json
 import logging
 import time
+import uuid
 from collections import defaultdict
 from typing import Any
 
 from core.data_manager.manager import DataManager
 from core.perf_trace import PerfTrace
+from core.runtime_metadata import SAFACTORY_INTERNAL_ENV_KEY, session_sub_job_id
 
 from gateway.anthropic_messages import (
     AnthropicMessageConversionError,
@@ -30,6 +32,8 @@ class GatewayStorage:
         self.data_manager = data_manager
         self._needs_env_config: dict[str, bool] = {}
         self._job_probe_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self.owner_id = str(uuid.uuid4())
+        self._job_shards: dict[str, frozenset[str]] = {}
 
     @classmethod
     async def from_config(cls, cfg: GatewayConfig) -> "GatewayStorage":
@@ -55,6 +59,9 @@ class GatewayStorage:
         return bool(refs)
 
     async def count_environment_rows(self, job_id: str) -> int:
+        return len(await self.pending_environment_refs(job_id))
+
+    async def pending_environment_refs(self, job_id: str) -> list[dict[str, Any]]:
         """Refresh this job's enrichment policy and report unfinished rows to the launcher."""
         async with self._job_probe_locks[job_id]:
             pending = await self.data_manager.list_environment_refs(
@@ -62,43 +69,83 @@ class GatewayStorage:
             )
             # Finished environments still carry valid datasets on resume.
             self._needs_env_config[job_id] = bool(pending) or await self._has_environment_rows(job_id)
-            return len(pending)
+            return pending
+
+    async def _environment_policy(self, binding: GatewaySessionBinding, job_id: str) -> tuple[bool, frozenset[str]]:
+        async with self._job_probe_locks[job_id]:
+            if job_id not in self._needs_env_config:
+                try:
+                    self._needs_env_config[job_id] = await self._has_environment_rows(job_id)
+                    if not self._needs_env_config[job_id]:
+                        # A fresh negative probe also rules out a registered shard.
+                        binding.registration_checked = True
+                except Exception:
+                    log.exception("Gateway environment probe failed: job_id=%s", job_id)
+            shards = self._job_shards.get(job_id)
+            check_registration = not binding.registration_checked or self._needs_env_config.get(job_id)
+            if self.cfg.storage_type == "cloud" and shards is None and check_registration:
+                # The env probe only governs dataset enrichment. Resolve routing
+                # independently if it failed or another session cached a negative.
+                shards = frozenset(await self.data_manager.get_sub_job_ids(job_id) or ())
+                if shards:
+                    self._needs_env_config[job_id] = True
+                if self._needs_env_config.get(job_id):
+                    self._job_shards[job_id] = shards
+                binding.registration_checked = True
+            return self._needs_env_config.get(job_id, False), shards or frozenset()
 
     async def bind_session_environment(self, binding: GatewaySessionBinding) -> None:
-        """Resolve optional metadata; the job in the request URL owns the trajectory."""
+        """Load the immutable write assignment before forwarding any inference."""
         job_id = binding.job_id
         if not job_id:
             raise ValueError("Gateway session requires a job_id")
-
-        try:
-            if job_id not in self._needs_env_config:
-                # Another replica or a direct client may not have run our preflight.
-                async with self._job_probe_locks[job_id]:
-                    if job_id not in self._needs_env_config:
-                        self._needs_env_config[job_id] = await self._has_environment_rows(job_id)
-            async with binding.environment_lock:
-                if not self._needs_env_config[job_id]:
-                    binding.dataset = None
-                    binding.environment_checked = False
-                    return
-                if binding.environment_checked:
-                    return
+        if binding.environment_checked:
+            return
+        async with binding.environment_lock:
+            if binding.environment_checked:
+                return
+            needs_env, shards = await self._environment_policy(binding, job_id)
+            if not needs_env:
+                return
+            try:
                 rows = await self.data_manager.list_environment_rows(
                     job_id=job_id, env_id=binding.session_id, is_deleted=False, limit=1,
                 )
-                if rows:
-                    row = rows[0]
-                    params = row.get("env_params")
-                    if isinstance(params, str):
-                        params = _json_loads(params)
-                    binding.env_name = row.get("env_name")
-                    binding.group_id = row.get("group_id")
-                    binding.dataset = params.get("dataset") if isinstance(params, dict) else None
-                    binding.environment_checked = True
-        except Exception:
-            # A failed probe leaves the job unknown; a failed lookup is retried on
-            # the next request. Neither prevents recording this inference.
-            log.exception("Gateway environment lookup failed: job_id=%s session_id=%s", job_id, binding.session_id)
+            except Exception:
+                if shards:
+                    raise
+                log.exception("Gateway environment lookup failed: job_id=%s session_id=%s", job_id, binding.session_id)
+                return
+            if not rows:
+                if shards:
+                    raise ValueError("split job has no environment binding for this session")
+                return
+            row = rows[0]
+            params = row.get("env_params")
+            if isinstance(params, str):
+                params = _json_loads(params)
+            assigned = session_sub_job_id(params if isinstance(params, dict) else None)
+            if assigned is not None or shards:
+                if not assigned or assigned not in shards or not assigned.startswith(f"{job_id}#"):
+                    raise ValueError("session has no valid registered sub_job_id")
+                if params[SAFACTORY_INTERNAL_ENV_KEY].get("gateway_owner_id") != self.owner_id:
+                    raise ValueError("split session belongs to another Gateway instance")
+                if row.get("finished"):
+                    raise ValueError("finished split session cannot be reopened")
+                # New bindings cannot restart a sequence belonging to an existing episode.
+                existing = await self.data_manager.list_session_steps(
+                    binding.session_id, job_id=job_id, sub_job_id=assigned, limit=1,
+                    columns=["record_id"], checkout_latest=True,
+                )
+                if existing and binding.close_completion_mode != "abort":
+                    raise ValueError("split session already has trajectory rows; resume cleanup required")
+                if existing:
+                    binding.writes.failed = True
+                binding.sub_job_id = assigned
+            binding.env_name = row.get("env_name")
+            binding.group_id = row.get("group_id")
+            binding.dataset = params.get("dataset") if isinstance(params, dict) else None
+            binding.environment_checked = True
 
     async def record_inference_step(
         self,
@@ -166,7 +213,14 @@ class GatewayStorage:
                         provider_meta=provider_meta,
                     ))
             with trace.span("storage.record_steps_batch", table="session_steps"):
-                await self.data_manager.insert_session_step_rows(steps)
+                committed = await self.data_manager.insert_session_step_rows(steps)
+                for index, (binding, record) in enumerate(batch):
+                    if binding.sub_job_id is None:
+                        continue
+                    record_id = steps[index]["record_id"]
+                    if len(committed) != len(steps) or committed[index] != record_id:
+                        raise RuntimeError("cloud writer did not acknowledge the submitted record")
+                    binding.writes.acknowledge(record, record_id)
             elapsed_ms = (time.perf_counter() - started) * 1000
             log.info(
                 "Gateway storage record_step batch complete: records=%d elapsed_ms=%.2f",
@@ -175,9 +229,13 @@ class GatewayStorage:
             )
             trace.emit_summary(status="success", elapsed_ms=elapsed_ms)
         except asyncio.CancelledError:
+            for binding, _ in batch:
+                binding.writes.failed = True
             trace.emit_summary(status="cancelled", error_type="CancelledError")
             raise
         except Exception as exc:
+            for binding, _ in batch:
+                binding.writes.failed = True
             trace.emit_summary(status="failed", error_type=type(exc).__name__, error=str(exc))
             raise
 
