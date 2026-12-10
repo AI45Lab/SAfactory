@@ -17,8 +17,9 @@ log = logging.getLogger("core.data_manager.cloud_delete_guard")
 _SQL_STRING = r"'(?:''|[^'])*'"
 _DELETE_FILTER = re.compile(
     rf"\s*job_id\s*=\s*(?P<job>{_SQL_STRING})"
-    rf"(?:\s+AND\s+(?:id|session_id)\s+IN\s*\(\s*{_SQL_STRING}"
-    rf"(?:\s*,\s*{_SQL_STRING})*\s*\))*\s*",
+    rf"(?:\s+AND\s+sub_job_id\s*=\s*(?P<shard>{_SQL_STRING}))?"
+    rf"(?P<selection>(?:\s+AND\s+(?:id|session_id)\s+IN\s*\(\s*{_SQL_STRING}"
+    rf"(?:\s*,\s*{_SQL_STRING})*\s*\))*)\s*",
     re.IGNORECASE,
 )
 
@@ -66,6 +67,12 @@ class CloudDeleteGuard:
                 f"{operation} requires an exact job_id equality filter matching "
                 f"{normalized_job_id!r}, optionally narrowed by id/session_id IN predicates"
             )
+        shard = matched.group("shard")
+        if shard is not None:
+            if not matched.group("selection"):
+                raise CloudDestructiveOperationError("shard cleanup requires explicit record or session IDs")
+            if not shard[1:-1].replace("''", "'").startswith(normalized_job_id + "#"):
+                raise CloudDestructiveOperationError("sub_job_id must belong to the confirmed parent job")
         if not self.db_uri or not self.landing_table:
             raise CloudDestructiveOperationError(
                 f"{operation} refused because the Cloud DB URI and landing table "

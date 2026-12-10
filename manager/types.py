@@ -99,6 +99,8 @@ class SimulationRunConfig:
     input_storage_config: Dict[str, Any] = field(default_factory=dict, repr=False)
     repeat_dataset_sequence: bool = False
     stop_after_success_score: Optional[float] = None
+    sub_job_size: Optional[int] = None
+    resume_workers_stopped: bool = False
 
 
 @dataclass(frozen=True, slots=True)

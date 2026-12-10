@@ -13,14 +13,14 @@ from core.data_manager.load_yaml import materialize_dataset_env_params
 from core.data_manager.contracts import SessionContext
 from core.data_manager.manager import DataManager
 from core.perf_trace import PerfTrace
-from core.runtime_metadata import strip_internal_env_params
+from core.runtime_metadata import SAFACTORY_INTERNAL_ENV_KEY, session_sub_job_id, strip_internal_env_params
 from evaluator.eval_types import (
     TRUNCATED_NO_REWARD_SCORE,
     EvalRequest,
     EvalResult,
     EvalStatus,
 )
-from evaluator.gateway_client import GatewayClient
+from evaluator.gateway_client import GatewayClient, SessionCloseReceipt
 from evaluator.reward_committer import RewardCommitter
 from evaluator.rule_evaluator import discover_rule_eval_spec
 from evaluator.service import EvaluationService
@@ -278,6 +278,10 @@ class SimulationWorkerGroup:
             release_reusable: bool | None = None
             cancelled = False
             gateway_finalized = self.gateway_client is None
+            receipt: SessionCloseReceipt | None = None
+            sub_job_id: str | None = None
+            gateway_owner_id: str | None = None
+            close_attempted = False
             try:
                 log.debug(
                     "worker=%d acquired agent=%s runtime=%s resource=%s reuse=%s",
@@ -288,7 +292,16 @@ class SimulationWorkerGroup:
                     lease.reuse_container,
                 )
                 with trace.span("create_session"):
-                    session = await self._create_session(lease)
+                    sub_job_id = session_sub_job_id(lease.env_params)
+                    if sub_job_id:
+                        if not sub_job_id.startswith(f"{self.cfg.job_id}#"):
+                            raise ValueError("Split lease belongs to another parent job")
+                        gateway_owner_id = lease.env_params[SAFACTORY_INTERNAL_ENV_KEY].get("gateway_owner_id")
+                        if not isinstance(gateway_owner_id, str) or not gateway_owner_id.strip():
+                            raise ValueError("A split lease requires its registered gateway owner")
+                        if self.gateway_client is None:
+                            raise RuntimeError("A split session requires a gateway close receipt")
+                    session = await self._create_session(lease, sub_job_id=sub_job_id)
                 trace.update_context(session_id=session.session_id)
                 request = self._build_start_request(lease, session, worker_id)
                 trace.mark(
@@ -314,15 +327,25 @@ class SimulationWorkerGroup:
                 completion_mode = self._gateway_completion_mode(result)
                 trace.update_context(gateway_completion_mode=completion_mode)
                 if self.gateway_client is not None:
+                    if sub_job_id and result.session_id != session.session_id:
+                        raise ValueError("Runner returned a different session than its split lease")
                     with trace.span("gateway_finalize"):
-                        gateway_finalized = await self._finalize_gateway_session(
+                        close_attempted = True
+                        closed = await self._finalize_gateway_session(
                             result.session_id,
                             rollout_status=result.status,
                             completion_mode=completion_mode,
                             worker_id=worker_id,
                             agent_key=agent_key,
-                            trace=trace,
+                            model=self.cfg.llm_model if sub_job_id else None,
+                            gateway_owner_id=gateway_owner_id,
                         )
+                        gateway_finalized = closed is not None
+                        if gateway_finalized and sub_job_id and completion_mode != "abort":
+                            receipt = SessionCloseReceipt.from_response(
+                                closed, job_id=self.cfg.job_id, sub_job_id=sub_job_id,
+                                session_id=session.session_id, model=self.cfg.llm_model, gateway_owner_id=gateway_owner_id,
+                            )
 
                 if not gateway_finalized:
                     result.status = "failed"
@@ -338,6 +361,7 @@ class SimulationWorkerGroup:
                         lease,
                         trace,
                         artifacts={"metrics": dict(result.metrics or {})},
+                        receipt=receipt,
                     )
                     release_reusable = False
                 elif evaluation_requested:
@@ -385,6 +409,7 @@ class SimulationWorkerGroup:
                                 await self.reward_committer.commit(
                                     session_id=result.session_id,
                                     eval_result=eval_result,
+                                    **({"receipt": receipt} if receipt else {}),
                                 )
                             result.total_reward = eval_result.normalized_score_10
                             with trace.span("mark_environment_finished"):
@@ -397,6 +422,7 @@ class SimulationWorkerGroup:
                                 lease,
                                 trace,
                                 artifacts=dict(eval_result.artifacts or {}),
+                                receipt=receipt,
                                 eval_reason=eval_result.error_text or eval_result.reason,
                             )
                         else:
@@ -409,6 +435,7 @@ class SimulationWorkerGroup:
                             lease,
                             trace,
                             artifacts={"metrics": dict(result.metrics or {})},
+                            receipt=receipt,
                             eval_reason=(
                                 f"rule evaluator not found for environment {lease.agent_name!r}"
                             ),
@@ -426,6 +453,7 @@ class SimulationWorkerGroup:
                         session_id=result.session_id,
                         job_id=self.cfg.job_id,
                         llm_model=self.cfg.llm_model,
+                        receipt=receipt,
                     )
                     await self.data_manager.mark_environment_finished(lease.agent_id)
                     release_reusable = None
@@ -464,16 +492,19 @@ class SimulationWorkerGroup:
             finally:
                 try:
                     if self.gateway_client is not None and session is not None:
-                        if not gateway_finalized:
-                            gateway_finalized = await self._finalize_gateway_session(
+                        if not gateway_finalized and not (sub_job_id and close_attempted):
+                            await self._finalize_gateway_session(
                                 session.session_id,
                                 rollout_status=result.status if result is not None else "cancelled",
                                 completion_mode="abort",
                                 worker_id=worker_id,
                                 agent_key=agent_key,
-                                trace=trace,
+                                gateway_owner_id=gateway_owner_id,
                             )
-                        await self._clean_gateway_session(session.session_id)
+                        if not sub_job_id or (
+                            receipt is not None and result is not None and result.status in {"succeeded", "truncated"}
+                        ):
+                            await self._clean_gateway_session(session.session_id, gateway_owner_id=gateway_owner_id)
                     if result is not None:
                         with trace.span("record_circuit_result"):
                             await self._record_circuit_result(result, worker_id=worker_id, agent_key=agent_key)
@@ -578,30 +609,23 @@ class SimulationWorkerGroup:
         completion_mode: str,
         worker_id: int,
         agent_key: str,
-        trace: PerfTrace | None = None,
-    ) -> bool:
+        model: str | None = None,
+        gateway_owner_id: str | None = None,
+    ) -> dict[str, Any] | None:
         if self.gateway_client is None:
-            return True
+            return {}
         reason = {
             "complete": "rollout_finished",
             "seal": "rollout_sealed",
             "abort": "system_error",
         }[completion_mode]
         try:
-            if trace is None:
-                await self.gateway_client.close_session(
-                    session_id,
-                    reason=reason,
-                    completion_mode=completion_mode,
-                )
-            else:
-                with trace.span("gateway_close_session"):
-                    await self.gateway_client.close_session(
-                        session_id,
-                        reason=reason,
-                        completion_mode=completion_mode,
-                    )
-            return True
+            response = await self.gateway_client.close_session(
+                session_id, reason=reason, completion_mode=completion_mode,
+                **({"model": model} if model is not None else {}),
+                **({"gateway_owner_id": gateway_owner_id} if gateway_owner_id else {}),
+            )
+            return response if isinstance(response, dict) else {}
         except Exception as exc:
             log.warning(
                 "worker=%d agent=%s gateway session finalization failed; preserving rollout status=%s "
@@ -612,13 +636,15 @@ class SimulationWorkerGroup:
                 session_id,
                 exc,
             )
-            return False
+            return None
 
-    async def _clean_gateway_session(self, session_id: str) -> None:
+    async def _clean_gateway_session(self, session_id: str, *, gateway_owner_id: str | None = None) -> None:
         if self.gateway_client is None:
             return
         try:
-            cleaned = await self.gateway_client.clean_session(session_id)
+            cleaned = await self.gateway_client.clean_session(
+                session_id, **({"gateway_owner_id": gateway_owner_id} if gateway_owner_id else {}),
+            )
             log.info(
                 "gateway session cleaned after worker completion: session_id=%s status=%s",
                 session_id,
@@ -687,6 +713,7 @@ class SimulationWorkerGroup:
         trace: PerfTrace,
         *,
         artifacts: dict[str, Any],
+        receipt: SessionCloseReceipt | None = None,
         eval_reason: str | None = None,
     ) -> None:
         """Commit a truncated session that has no score as TRUNCATED_NO_REWARD_SCORE."""
@@ -698,6 +725,7 @@ class SimulationWorkerGroup:
         with trace.span("reward_commit_truncated"):
             await self.reward_committer.commit(
                 session_id=result.session_id,
+                **({"receipt": receipt} if receipt else {}),
                 eval_result=EvalResult(
                     session_id=result.session_id,
                     status=EvalStatus.TRUNCATED.value,
@@ -766,13 +794,16 @@ class SimulationWorkerGroup:
             },
         )
 
-    async def _create_session(self, lease: SimulationAgentLease) -> SessionContext:
+    async def _create_session(
+        self, lease: SimulationAgentLease, *, sub_job_id: str | None = None,
+    ) -> SessionContext:
         maybe_session = self.data_manager.create_session(
             env_id=lease.agent_id,
             env_name=lease.agent_name,
             llm_model=self.cfg.llm_model,
             group_id=lease.group_id,
             job_id=self.cfg.job_id,
+            **({"sub_job_id": sub_job_id} if sub_job_id else {}),
         )
         if inspect.isawaitable(maybe_session):
             return await maybe_session

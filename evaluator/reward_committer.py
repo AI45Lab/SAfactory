@@ -9,6 +9,7 @@ from typing import Any
 from core.data_manager.manager import DataManager
 from core.perf_trace import PerfTrace
 from evaluator.eval_types import EvalResult, EvalStatus, to_jsonable
+from evaluator.gateway_client import SessionCloseReceipt
 from evaluator.trajectory_policy import (
     NON_TRAJECTORY_EVENT_TYPES,
     metadata_from_row,
@@ -49,7 +50,14 @@ class RewardCommitter:
         *,
         session_id: str,
         eval_result: EvalResult,
+        receipt: SessionCloseReceipt | None = None,
     ) -> None:
+        if receipt is not None and (
+            self.storage_type != "cloud" or receipt.job_id != self.data_manager.job_id
+            or receipt.session_id != session_id or receipt.model != self.llm_model
+            or eval_result.session_id != session_id
+        ):
+            raise ValueError("Reward target and evaluation belong to different sessions or models")
         if eval_result.status not in {
             EvalStatus.SUCCEEDED,
             EvalStatus.SUCCEEDED.value,
@@ -85,6 +93,7 @@ class RewardCommitter:
                 await self._commit_data_manager(
                     session_id=session_id,
                     eval_result=eval_result,
+                    receipt=receipt,
                 )
             log.info(
                 "EVAL REWARD commit complete: session=%s score=%.4f",
@@ -104,12 +113,20 @@ class RewardCommitter:
         *,
         session_id: str,
         eval_result: EvalResult,
+        receipt: SessionCloseReceipt | None,
     ) -> None:
         truncated = eval_result.status in {
             EvalStatus.TRUNCATED,
             EvalStatus.TRUNCATED.value,
         }
-        rows, target = await self._read_reward_target(session_id)
+        shard = {"sub_job_id": receipt.sub_job_id} if receipt else {}
+        summary_id = str(uuid.uuid5(
+            uuid.NAMESPACE_URL, f"safactory:evaluation-summary:{self.data_manager.job_id}:{session_id}",
+        ))
+        if receipt and receipt.target_state != "legacy":
+            rows, target = await self._target_from_receipt(receipt, summary_id)
+        else:
+            rows, target = await self._read_reward_target(session_id, **shard)
         log.info(
             "EVAL REWARD rows: session=%s total_rows=%d target_found=%s",
             session_id,
@@ -135,16 +152,14 @@ class RewardCommitter:
             summary = _existing_eval_summary_row(rows, session_id, is_cloud=is_cloud)
             if summary is None:
                 reference = rows[-1] if rows else {}
-                record_ids = await self.data_manager.upsert_session_step_rows([{
-                    "record_id": str(uuid.uuid5(
-                        uuid.NAMESPACE_URL,
-                        f"safactory:evaluation-summary:{self.data_manager.job_id}:{session_id}",
-                    )),
+                summary_row = {
+                    "record_id": summary_id,
+                    **shard,
                     "session_id": session_id,
                     "env_id": session_id,
                     "step_id": _next_step_id(rows),
                     "env_name": str(reference.get("env_name") or "gateway"),
-                    "llm_model": str(reference.get("llm_model") or ""),
+                    "llm_model": receipt.model if receipt else str(reference.get("llm_model") or ""),
                     "group_id": str(reference.get("group_id") or ""),
                     "job_id": str(reference.get("job_id") or self.data_manager.job_id or ""),
                     "messages": [],
@@ -153,8 +168,14 @@ class RewardCommitter:
                     "meta_json": summary_metadata,
                     "is_trainable": False,
                     **reward_updates,
-                }])
-                recorded = len(record_ids)
+                }
+                if receipt:
+                    summary_row["created_at"] = await self._summary_created_at(receipt)
+                record_ids = await self.data_manager.upsert_session_step_rows([summary_row])
+                recorded = (
+                    await _verify_reward(self.data_manager, summary_row, reward_updates)
+                    if receipt else len(record_ids)
+                )
             else:
                 if not is_cloud:
                     reward_updates["meta_json"] = _merge_meta_json(
@@ -183,11 +204,47 @@ class RewardCommitter:
                 f"Cannot commit evaluation reward: session row was not updated for {session_id}"
             )
 
+    async def _summary_created_at(self, receipt: SessionCloseReceipt) -> int:
+        if receipt.closed_at is not None:
+            return receipt.closed_at
+        # Older gateways omit the close time. The persisted environment time
+        # remains stable even if the acknowledgement of the first write is lost.
+        envs = await self.data_manager.list_environment_rows(
+            job_id=receipt.job_id, env_id=receipt.session_id, limit=2,
+        )
+        if len(envs) != 1 or not envs[0].get("created_at"):
+            raise RuntimeError(f"Missing stable timestamp for evaluation summary {receipt.session_id}")
+        return int(envs[0]["created_at"])
+
+    async def _target_from_receipt(
+        self, receipt: SessionCloseReceipt, summary_id: str,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        scope = dict(session_id=receipt.session_id, job_id=receipt.job_id, sub_job_id=receipt.sub_job_id)
+        if receipt.target_state == "found":
+            return [], {**scope, "record_id": receipt.record_id, "step_id": receipt.step_id,
+                        "llm_model": receipt.model}
+        # A retry must patch the original summary, even if its acknowledgement was lost.
+        existing = await self.data_manager.list_session_steps(
+            **scope, record_id=summary_id, checkout_latest=True,
+            columns=["record_id", "step_id", "session_id", "job_id", "sub_job_id", "meta_json"],
+        )
+        if existing:
+            if len(existing) != 1 or _existing_eval_summary_row(existing, receipt.session_id, is_cloud=True) is None:
+                raise RuntimeError(f"Conflicting evaluation summary for {receipt.session_id}")
+            return existing, None
+        latest = await self.data_manager.list_session_steps(
+            **scope, limit=1, latest_first=True, checkout_latest=True,
+            columns=["step_id", "llm_model", "env_name", "group_id"],
+        )
+        return latest, None
+
     async def _read_reward_target(
         self,
         session_id: str,
+        *, sub_job_id: str | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
-        use_gateway_target = self.gateway_client is not None and bool(self.llm_model)
+        shard = {"sub_job_id": sub_job_id} if sub_job_id else {}
+        use_gateway_target = bool(self.llm_model) and (sub_job_id is not None or self.gateway_client is not None)
         columns = [
             "record_id",
             "session_id",
@@ -201,8 +258,10 @@ class RewardCommitter:
         ]
         if self.storage_type == "cloud":
             columns.append("dataset_type")
+        if sub_job_id:
+            columns.append("sub_job_id")
         target_step_id: int | None = None
-        if use_gateway_target:
+        if use_gateway_target and sub_job_id is None:
             try:
                 target_step_id = await self.gateway_client.get_latest_success_step(
                     session_id,
@@ -222,6 +281,7 @@ class RewardCommitter:
                 rows = await self.data_manager.list_session_steps(
                     session_id,
                     job_id=self.data_manager.job_id,
+                    **shard,
                     step_id=target_step_id,
                     llm_model=self.llm_model,
                     columns=columns,
@@ -242,6 +302,7 @@ class RewardCommitter:
                     rows = await self.data_manager.list_session_steps(
                         session_id,
                         job_id=self.data_manager.job_id,
+                        **shard,
                         step_id=target_step_id,
                         llm_model=self.llm_model,
                         columns=[*columns, "messages", "response"],
@@ -265,9 +326,14 @@ class RewardCommitter:
                 f"{target_step_id} is not visible for session {session_id}"
             )
 
+        # A drained legacy split receipt has no exact target. The parent/shard
+        # store is authoritative, including after gateway cache loss.
+        window = {"latest_first": True, "limit": 10000} if sub_job_id else {}
         rows = await self.data_manager.list_session_steps(
             session_id,
             job_id=self.data_manager.job_id,
+            **shard,
+            **window,
             columns=columns,
             checkout_latest=True,
         )
@@ -285,6 +351,8 @@ class RewardCommitter:
             rows = await self.data_manager.list_session_steps(
                 session_id,
                 job_id=self.data_manager.job_id,
+                **shard,
+                **window,
                 columns=[*columns, "messages", "response"],
                 checkout_latest=True,
             )
@@ -293,6 +361,8 @@ class RewardCommitter:
                 llm_model=self.llm_model if use_gateway_target else None,
                 require_http_200=use_gateway_target,
             )
+        if sub_job_id and target is None and len(rows) >= window["limit"]:
+            raise RuntimeError(f"Legacy Gateway target is ambiguous for session {session_id!r}")
         return rows, target
 
     def _build_eval_payload(self, *, session_id: str, eval_result: EvalResult) -> dict[str, Any]:
@@ -362,17 +432,26 @@ async def _patch_persisted_row(
 ) -> int:
     record_id = str(row.get("record_id") or row.get("id") or "")
     job_id = str(row.get("job_id") or data_manager.job_id or "")
+    shard = {"sub_job_id": row["sub_job_id"]} if row.get("sub_job_id") else {}
     patch = {
         "job_id": job_id,
+        **shard,
         "record_id": record_id,
         "dataset_type": str(row.get("dataset_type") or "RL"),
         **updates,
     }
     await data_manager.patch_session_step_rows([patch])
+    return await _verify_reward(data_manager, row, updates)
+
+
+async def _verify_reward(
+    data_manager: Any, row: dict[str, Any], updates: dict[str, Any],
+) -> int:
     persisted = await data_manager.list_session_steps(
         str(row.get("session_id") or ""),
-        job_id=job_id,
-        record_id=record_id,
+        job_id=str(row.get("job_id") or data_manager.job_id),
+        **({"sub_job_id": row["sub_job_id"]} if row.get("sub_job_id") else {}),
+        record_id=str(row.get("record_id") or row["id"]),
         columns=["record_id", *updates.keys()],
         checkout_latest=True,
     )

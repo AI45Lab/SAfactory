@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import uuid
 from typing import Any, Dict, Optional
 
+from core.data_manager.contracts import gateway_record_id
 from gateway.models import GatewaySessionBinding, GatewayTelemetryRecord
 
 
@@ -22,19 +22,12 @@ def build_gateway_step_row(
     job_id = record.job_id or binding.job_id
     if not job_id or (binding.job_id and binding.job_id != job_id):
         raise ValueError("Gateway trajectory requires a consistent URL job_id")
+    if binding.sub_job_id and record.session_id != binding.session_id:
+        raise ValueError("split trajectory session does not match its binding")
     meta_json["dataset"] = dataset
     if provider_meta:
         meta_json.update(provider_meta)
-    record_id = str(uuid.uuid5(
-        uuid.NAMESPACE_URL,
-        ":".join((
-            job_id,
-            record.session_id,
-            str(record.seq_id),
-            record.requested_model,
-            record.event_type,
-        )),
-    ))
+    record_id = gateway_record_id(job_id, record.session_id, record.seq_id, record.requested_model, record.event_type)
     return {
         "record_id": record_id,
         "session_id": record.session_id,
@@ -44,6 +37,8 @@ def build_gateway_step_row(
         "llm_model": record.requested_model,
         "group_id": binding.group_id or "",
         "job_id": job_id,
+        **({"sub_job_id": binding.sub_job_id, "created_at": int(record.created_at.timestamp())}
+           if binding.sub_job_id is not None else {}),
         "messages": messages,
         "request": record.request,
         "response": response,

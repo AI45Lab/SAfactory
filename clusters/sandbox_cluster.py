@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-import base64
+import hashlib
 import logging
 import shlex
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path, PurePosixPath
@@ -726,7 +727,6 @@ class SandboxClusterBackend(ClusterBackend):
         result_root = str(cfg["result_artifact_root"])
         job_id = str(self._cluster_cfg.get("job_id") or "")
         result_dir = str(Path(result_root) / safe_path_part(job_id)) if job_id else result_root
-        commands = [sandbox_results_setup_command(result_dir)]
         runner = dict(cfg.get("runner_entrypoint") or {})
         runner_target = str(runner.get("target") or "")
         runner_path = (
@@ -738,33 +738,67 @@ class SandboxClusterBackend(ClusterBackend):
             if runner_target not in run_command:
                 raise ValueError("Sandbox run_command must reference runner_entrypoint.target")
             run_command = run_command.replace(runner_target, runner_path)
-        for item in cfg.get("embedded_files", []) or []:
-            source = Path(str(item["source"]))
+        files = []
+        directories = set()
+        for item in cfg.get("embedded_files") or []:
+            source = Path(item["source"])
             if not source.is_file():
                 raise FileNotFoundError(f"Sandbox embedded file not found: {source}")
-            target = runner_path if str(item["target"]) == runner_target else str(item["target"])
-            encoded = base64.b64encode(source.read_bytes()).decode("ascii")
-            commands.append(
-                f"mkdir -p {shlex.quote(str(Path(target).parent))} && "
-                f"printf %s {shlex.quote(encoded)} | base64 -d > {shlex.quote(target)}"
-            )
-        output = await run_sandbox_command(
-            sandbox,
-            " && ".join(commands),
-            timeout_s=float(cfg.get("bootstrap_timeout_s", 120.0)),
-        )
-        if output.exit_code == 73:
-            raise RuntimeConfigurationError(
-                f"Sandbox {sandbox.id} results directory is not writable: {result_dir}; "
-                f"readOnly=false does not grant AFS filesystem permissions: {output.stderr or output.stdout}"
-            )
-        if output.exit_code != 0:
-            raise RuntimeError(
-                f"Sandbox {sandbox.id} bootstrap failed; verify readOnly=false and AFS permissions "
-                f"for {result_root}: {output.stderr or output.stdout}"
-            )
+            target = PurePosixPath(runner_path if item["target"] == runner_target else item["target"])
+            files.append((source, target))
+            directories.add(str(target.parent))
+
+        setup = sandbox_results_setup_command(result_dir)
+        if directories:
+            setup += " && " + shlex.join(["mkdir", "-p", "--", *sorted(directories)])
+        timeout_s = float(cfg.get("bootstrap_timeout_s", 120.0))
+        async with asyncio.timeout(timeout_s):
+            output = await run_sandbox_command(sandbox, setup, timeout_s=timeout_s)
+            if output.exit_code == 73:
+                raise RuntimeConfigurationError(
+                    f"Sandbox {sandbox.id} results directory is not writable: {result_dir}; "
+                    f"readOnly=false does not grant AFS filesystem permissions: {output.stderr or output.stdout}"
+                )
+            if output.exit_code != 0:
+                raise RuntimeError(f"Sandbox {sandbox.id} bootstrap failed: {output.stderr or output.stdout}")
+            if files:
+                await self._upload_embedded_files(sandbox, files, timeout_s)
         log.info("Sandbox ready: id=%s runner=%s results=%s", sandbox.id, runner_path, result_dir)
         return run_command, runner_path
+
+    @staticmethod
+    async def _upload_embedded_files(
+        sandbox: Any, files: list[tuple[Path, PurePosixPath]], timeout_s: float,
+    ) -> None:
+        from opensandbox.models.filesystem import WriteEntry
+
+        uploads = []
+        checks = []
+        publish = []
+        for source, target in files:
+            # Keep file bytes out of bash -c and stage on the destination filesystem.
+            temporary = target.with_name(f".safactory-{uuid.uuid4().hex}.part")
+            data = source.read_bytes()
+            uploads.append(WriteEntry(path=str(temporary), data=data, mode=600))
+            digest = hashlib.sha256(data).hexdigest()
+            staged = shlex.quote(str(temporary))
+            destination = shlex.quote(str(target))
+            # Preserve executable scripts and restricted source permissions.
+            mode = (source.stat().st_mode & 0o755) | 0o600
+            checks.append(
+                f'[ -f {staged} ] && [ ! -L {staged} ] && '
+                f'[ "$(sha256sum < {staged} | cut -d " " -f 1)" = {digest} ] && '
+                f"chmod -- {mode:o} {staged} && [ ! -d {destination} ]"
+            )
+            publish.append(f"mv -f -- {staged} {destination} && [ -r {destination} ]")
+
+        await sandbox.files.write_files(uploads)
+        output = await run_sandbox_command(sandbox, " && ".join(checks + publish), timeout_s=timeout_s)
+        if output.exit_code != 0:
+            raise RuntimeError(
+                f"Sandbox {sandbox.id} embedded file verification or install failed: "
+                f"{output.stderr or output.stdout or 'missing file or SHA-256 mismatch'}"
+            )
 
     async def _terminate(self, sandbox_id: str, sandbox: Any | None) -> None:
         if sandbox is not None:

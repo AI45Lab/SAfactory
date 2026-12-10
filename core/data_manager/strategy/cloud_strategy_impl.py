@@ -9,6 +9,7 @@ import uuid
 import base64
 import tempfile
 from dataclasses import replace
+from functools import cached_property
 from typing import List, Dict, Optional, Any, Set
 from datetime import date
 
@@ -16,6 +17,7 @@ from core.data_manager.cloud_delete_guard import CloudDeleteGuard
 from core.data_manager.contracts import EnvironmentQuery, SessionStepQuery
 from core.data_manager.strategy.base_strategy import StorageStrategy
 from core.perf_trace import PerfTrace
+from core.runtime_metadata import session_sub_job_id
 
 log = logging.getLogger("cloud_strategy")
 
@@ -345,7 +347,7 @@ class CloudStrategy(StorageStrategy):
         self.confirm_cloud_delete_job_id = str(confirm_cloud_delete_job_id or "").strip()
         self.confirm_production = bool(confirm_production)
 
-        self.client: Any = None
+        self._client_config: Any = None
         self.env_manager: Any = None
         self.s3_uploader: Any = None
 
@@ -366,8 +368,14 @@ class CloudStrategy(StorageStrategy):
 
         # In-memory caches
         self._env_configs: Dict[str, Dict] = {}
+        self._registered_shards: dict[str, tuple[str, ...]] = {}
         self._record_job_ids: Dict[str, Optional[str]] = {}
         self._record_session_ids: Dict[str, str] = {}
+
+    @cached_property
+    def client(self):
+        """Open the landing client on first use, after split env registration."""
+        return WTGatewayClient(self._client_config)
 
     async def init(self):
         """Initialize cloud clients"""
@@ -392,7 +400,7 @@ class CloudStrategy(StorageStrategy):
         os.environ.setdefault("AWS_EC2_METADATA_DISABLED", "true")
         _load_wt_sdk()
 
-        # 1. Initialize WTGatewayClient
+        # Configure landing now; the launcher registers environments before its first landing read.
         config = GatewayConfig(
             dldb_model=self.dldb_model,
             enable_dldb_timing_logs=self.enable_dldb_timing_logs,
@@ -407,19 +415,7 @@ class CloudStrategy(StorageStrategy):
         self.db_url = config.tables.landing_db_uri
         self.profile = config.tables.profile
 
-        try:
-            self.client = WTGatewayClient(config)
-            log.debug(
-                "CloudStrategy landing=%s/%s serving=%s/%s profile=%s",
-                self.db_url,
-                config.tables.landing_table,
-                config.tables.serving_db_uri,
-                config.tables.serving_table,
-                self.profile,
-            )
-        except Exception as e:
-            log.error(f"Failed to initialize WTGatewayClient: {e}")
-            raise
+        self._client_config = config
 
         # EnvConfigManager resolves storage options for the configured URI.
         try:
@@ -442,7 +438,7 @@ class CloudStrategy(StorageStrategy):
             log.error(f"Failed to initialize EnvConfigManager: {e}")
             raise
         
-        # 3. Initialize S3Uploader
+        # Initialize S3Uploader
         try:
             self.s3_uploader = S3Uploader()
         except Exception as e:
@@ -522,6 +518,31 @@ class CloudStrategy(StorageStrategy):
     async def get_all_environments(self, job_id: Optional[str] = None) -> List[Dict]:
         """Get all environments from the config store."""
         return await self.list_environment_rows(EnvironmentQuery(job_id=job_id))
+
+    async def get_sub_job_ids(self, job_id: str) -> Optional[List[str]]:
+        """Read the current SDK registration, including on creator recovery."""
+        await self.init()
+        registered = await asyncio.to_thread(self.env_manager.get_sub_job_ids, job_id)
+        previous = self._registered_shards.get(job_id)
+        if previous and list(previous) != registered:
+            raise ValueError(f"shard registration changed for {job_id!r}")
+        self._registered_shards[job_id] = tuple(registered or ())
+        return registered
+
+    async def assert_landing_empty(self, job_id: str, sub_job_ids: List[str]) -> None:
+        """Check proposed buckets without priming the runtime client's pre-registration cache."""
+        await self.init()
+        if not job_id or not sub_job_ids or any(s != job_id and not s.startswith(job_id + "#") for s in sub_job_ids):
+            raise ValueError("a landing preflight requires a parent and its proposed buckets")
+        buckets = ", ".join(f"'{_escape_sql_literal(shard)}'" for shard in sub_job_ids)
+        scope = f"job_id = '{_escape_sql_literal(job_id)}' AND sub_job_id IN ({buckets})"
+
+        def probe():
+            with WTGatewayClient(self._client_config) as reader:
+                return reader.query_data(filter_query=scope, columns=["id"], limit=1, checkout_latest=True)
+
+        if await asyncio.to_thread(probe):
+            raise RuntimeError(f"landing rows already exist before shard registration: {job_id}")
 
     async def get_environment_by_env_id(self, env_id: str) -> Optional[Dict[str, Any]]:
         """Retrieve one environment config from cache or cloud EnvConfigManager."""
@@ -696,8 +717,18 @@ class CloudStrategy(StorageStrategy):
                 "finished": bool(row.get("finished", False)),
                 "created_at": int(row.get("created_at") or time.time()),
             }
+            shards = row.get("sub_job_ids")
+            assigned = session_sub_job_id(config["env_params"])
+            if shards is not None or assigned is not None:
+                if not isinstance(shards, list) or not assigned or assigned not in shards:
+                    raise ValueError(f"invalid shard assignment for env {env_id!r}")
+                config["sub_job_ids"] = shards
             configs.append(config)
         await asyncio.to_thread(self.env_manager.save_config, configs)
+        for config in configs:
+            job = config["job_id"]
+            if config.get("sub_job_ids") and not self._registered_shards.get(job):
+                self._registered_shards.pop(job, None)
         self._env_configs.update({row["env_id"]: row for row in configs})
         return env_ids
 
@@ -711,7 +742,7 @@ class CloudStrategy(StorageStrategy):
         unknown = set(updates) - allowed
         if unknown:
             raise ValueError(f"Unknown environment update fields: {sorted(unknown)}")
-        if query.group_id is not None:
+        if query.group_id is not None and "env_params" not in updates:
             updated = await asyncio.to_thread(
                 self.env_manager.update_configs_where, self._environment_filter_query(query), updates
             )
@@ -720,6 +751,10 @@ class CloudStrategy(StorageStrategy):
             self._env_configs.clear()
             return updated
         rows = await self.list_environment_rows(query)
+        if "env_params" in updates:
+            assignment = session_sub_job_id(updates["env_params"])
+            if any(session_sub_job_id(row.get("env_params")) != assignment for row in rows):
+                raise ValueError("an environment's sub_job_id cannot be changed after registration")
         updated = 0
         for row in rows:
             env_id = str(row.get("env_id") or "")
@@ -756,6 +791,11 @@ class CloudStrategy(StorageStrategy):
     async def delete_session_step_rows(self, query: SessionStepQuery) -> int:
         await self.init()
         job_id = str(query.job_id or "").strip()
+        clauses = [f"job_id = '{_escape_sql_literal(job_id)}'"] if job_id else []
+        if query.sub_job_id is not None:
+            if not job_id or not any((query.session_id, *query.session_ids, query.record_id, *query.record_ids)):
+                raise ValueError("sharded session cleanup requires the parent and explicit session or record IDs")
+            clauses.append(f"sub_job_id = '{_escape_sql_literal(query.sub_job_id)}'")
         if query.record_id or query.record_ids:
             record_ids = tuple(dict.fromkeys(
                 item for item in (query.record_id,) + query.record_ids if item
@@ -763,28 +803,12 @@ class CloudStrategy(StorageStrategy):
             quoted = ", ".join(
                 f"'{_escape_sql_literal(item)}'" for item in record_ids if item
             )
-            clauses = [f"id IN ({quoted})"]
-            if job_id:
-                clauses.insert(0, f"job_id = '{_escape_sql_literal(job_id)}'")
-            landing_filter = " AND ".join(clauses)
-            selected = await self._preflight_destructive_delete(
-                operation="delete_session_step_rows",
-                job_id=job_id,
-                landing_filter=landing_filter,
-            )
-            return await self._delete_landing_rows(landing_filter, selected)
-        session_ids = list(query.session_ids)
-        if query.session_id:
-            session_ids.append(query.session_id)
-        unique_session_ids = tuple(dict.fromkeys(item for item in session_ids if item))
-        clauses = []
-        if job_id:
-            clauses.append(f"job_id = '{_escape_sql_literal(job_id)}'")
-        if unique_session_ids:
-            quoted_sessions = ", ".join(
-                f"'{_escape_sql_literal(item)}'" for item in unique_session_ids
-            )
-            clauses.append(f"session_id IN ({quoted_sessions})")
+            clauses.append(f"id IN ({quoted})")
+        else:
+            session_ids = dict.fromkeys((*query.session_ids, query.session_id))
+            quoted_sessions = ", ".join(f"'{_escape_sql_literal(item)}'" for item in session_ids if item)
+            if quoted_sessions:
+                clauses.append(f"session_id IN ({quoted_sessions})")
         if not clauses:
             raise ValueError("job_id or session_ids is required for cloud deletion")
         landing_filter = " AND ".join(clauses)
@@ -793,7 +817,15 @@ class CloudStrategy(StorageStrategy):
             job_id=job_id,
             landing_filter=landing_filter,
         )
-        return await self._delete_landing_rows(landing_filter, selected)
+        deleted = await self._delete_landing_rows(landing_filter, selected)
+        if query.sub_job_id is not None:
+            remaining = await asyncio.to_thread(
+                self.client.query_data, filter_query=landing_filter,
+                columns=["id"], limit=1, checkout_latest=True,
+            )
+            if remaining:
+                raise RuntimeError(f"previous session rows remain in shard {query.sub_job_id!r}")
+        return deleted
 
     async def _delete_landing_rows(self, landing_filter: str, selected: int) -> int:
         if not selected:
@@ -831,10 +863,42 @@ class CloudStrategy(StorageStrategy):
                 raise RuntimeError(f"failed to delete cloud env config env_id={env_id}")
             self._env_configs.pop(env_id, None)
 
+    async def _validate_landing_routes(self, rows: List[Dict[str, Any]]) -> None:
+        for row in rows:
+            job = str(row.get("job_id") or self.job_id)
+            shard = row.get("sub_job_id")
+            registered = self._registered_shards.get(job)
+            cached_env = self._env_configs.get(row.get("session_id")) or {}
+            split_hint = shard not in (None, job) or bool(cached_env.get("sub_job_ids"))
+            if (not registered and split_hint) or (
+                registered is None and self.env_manager is not None and not cached_env
+            ):
+                registered = await self.get_sub_job_ids(job)
+            if not registered and shard in (None, job):
+                continue
+            if not registered or shard not in registered:
+                raise ValueError(f"unregistered landing sub_job_id {shard!r} for {job!r}")
+            session = row.get("session_id")
+            if session:
+                env = cached_env
+                if not env or env.get("job_id") != job:
+                    matches = await self.list_environment_rows(EnvironmentQuery(job_id=job, env_id=session, limit=2))
+                    if len(matches) != 1:
+                        raise ValueError(f"no unique registered environment for session {session!r}")
+                    env = matches[0]
+                if session_sub_job_id(env.get("env_params")) != shard:
+                    raise ValueError(f"shard assignment mismatch for session {session!r}")
+
     def _landing_record_from_row(self, row: Dict[str, Any]) -> tuple[Any, str]:
         job_id = str(row.get("job_id") or self.job_id or "")
         if not job_id.strip():
             raise ValueError("job_id is required for a cloud landing record")
+        split = row.get("sub_job_id") not in (None, job_id)
+        if split:
+            if not row.get("record_id") or row.get("created_at") is None:
+                raise ValueError("a split landing event requires its original record_id and created_at")
+            if not row.get("session_id") or row.get("env_id", row["session_id"]) != row["session_id"]:
+                raise ValueError("a split landing event requires the registered env_id as session_id")
         record_id = str(row.get("record_id") or generate_deterministic_id({
             "job_id": job_id,
             "session_id": row.get("session_id"),
@@ -852,16 +916,17 @@ class CloudStrategy(StorageStrategy):
             meta_json.pop(field, None)
         record = LandingRecord(
             dataset_type=str(row.get("dataset_type") or CLOUD_DATASET_TYPE),
-            dt=str(row.get("dt") or date.today().isoformat()),
+            dt=row.get("dt") or (None if split else date.today().isoformat()),
             id=record_id,
             session_id=str(row.get("session_id") or ""),
             step_id=int(row.get("step_id") or 0),
             env_id=str(row.get("env_id") or row.get("session_id") or ""),
             job_id=job_id,
             job_name=job_id,
+            **({"sub_job_id": row["sub_job_id"]} if split else {}),
             group_id=row.get("group_id") or None,
             weight_version=0,
-            created_at=int(row.get("created_at") or time.time()),
+            created_at=int(row["created_at"] if row.get("created_at") is not None else time.time()),
             step_reward=float(row.get("step_reward") or 0.0),
             reward=row.get("reward"),
             messages=self._messages_to_landing_value(row.get("messages", [])),
@@ -902,25 +967,34 @@ class CloudStrategy(StorageStrategy):
         await self.init()
         if not rows:
             return []
-        records: List[Any] = []
+        await self._validate_landing_routes(rows)
+        append_records: List[Any] = []
+        split_records: List[Any] = []
         record_ids: List[str] = []
         for row in rows:
             record, record_id = self._landing_record_from_row(row)
-            records.append(record)
             record_ids.append(record_id)
             job_id = str(row.get("job_id") or self.job_id)
+            if row.get("sub_job_id") not in (None, job_id):
+                split_records.append(record)
+            else:
+                append_records.append(record)
             if job_id:
                 self._remember_record_job(record_id, job_id)
                 if row.get("session_id"):
                     self._record_session_ids[record_id] = str(row["session_id"])
-        if self._enable_buffer:
-            await self._buffer_records(records)
-        else:
+        if split_records:
+            # A successful return acknowledges durable writes for split sessions.
+            # Never put replayable events in the append buffer.
+            await self._upsert_complete_records(split_records)
+        if append_records and self._enable_buffer:
+            await self._buffer_records(append_records)
+        elif append_records:
             await self._timed_db_call(
                 "ingest_landing_batch",
                 self.client.ingest_landing_batch,
-                records,
-                trace_context={"record_count": len(records)},
+                append_records,
+                trace_context={"record_count": len(append_records)},
             )
         return record_ids
 
@@ -935,6 +1009,7 @@ class CloudStrategy(StorageStrategy):
         if self._enable_buffer:
             await self._flush_records()
 
+        await self._validate_landing_routes(rows)
         records: List[Any] = []
         record_ids: List[str] = []
         for row in rows:
@@ -943,6 +1018,10 @@ class CloudStrategy(StorageStrategy):
             record_ids.append(record_id)
             self._remember_record_job(record_id, str(row["job_id"]))
 
+        await self._upsert_complete_records(records)
+        return record_ids
+
+    async def _upsert_complete_records(self, records: List[Any]) -> None:
         upsert = getattr(self.client, "upsert_landing_batch", None)
         if not callable(upsert):
             raise RuntimeError("Cloud session-step upsert requires wt-data-platform-sdk>=0.6.2")
@@ -953,7 +1032,6 @@ class CloudStrategy(StorageStrategy):
             match_columns=["job_id", "id"],
             trace_context={"record_count": len(records)},
         )
-        return record_ids
 
     async def patch_session_step_rows(
         self,
@@ -966,7 +1044,8 @@ class CloudStrategy(StorageStrategy):
         if self._enable_buffer:
             await self._flush_records()
 
-        records: List[Any] = []
+        await self._validate_landing_routes(rows)
+        batches: dict[frozenset[str], list[Any]] = {}
         record_ids: List[str] = []
         for row in rows:
             record_id = str(row["record_id"])
@@ -978,6 +1057,8 @@ class CloudStrategy(StorageStrategy):
                 "created_at": 0,
                 "job_id": job_id,
             }
+            if row.get("sub_job_id") not in (None, job_id):
+                values["sub_job_id"] = row["sub_job_id"]
             for field in (
                 "step_reward",
                 "reward",
@@ -992,21 +1073,19 @@ class CloudStrategy(StorageStrategy):
             if "meta_json" in row:
                 meta_json = _meta_json_object(row["meta_json"])
                 values["meta_json"] = json.dumps(meta_json, ensure_ascii=False, default=str)
-            records.append(LandingRecord(**values))
+            batches.setdefault(frozenset(values), []).append(LandingRecord(**values))
             record_ids.append(record_id)
             self._remember_record_job(record_id, job_id)
 
         upsert = getattr(self.client, "upsert_landing_batch", None)
         if not callable(upsert):
             raise RuntimeError("Cloud session-step patch requires wt-data-platform-sdk>=0.6.3")
-        await self._timed_db_call(
-            "upsert_landing_batch",
-            upsert,
-            records,
-            match_columns=["job_id", "id"],
-            insert_missing=False,
-            trace_context={"record_count": len(records), "partial": True},
-        )
+        for records in batches.values():
+            await self._timed_db_call(
+                "upsert_landing_batch", upsert, records,
+                match_columns=["job_id", "id"], insert_missing=False,
+                trace_context={"record_count": len(records), "partial": True},
+            )
         return record_ids
 
     async def list_session_step_rows(
@@ -1019,6 +1098,8 @@ class CloudStrategy(StorageStrategy):
         clauses: List[str] = []
         if query.job_id:
             clauses.append(f"job_id = '{_escape_sql_literal(query.job_id)}'")
+        if query.sub_job_id is not None:
+            clauses.append(f"sub_job_id = '{_escape_sql_literal(query.sub_job_id)}'")
         if query.session_id:
             clauses.append(f"session_id = '{_escape_sql_literal(query.session_id)}'")
         if query.session_ids:
@@ -1042,7 +1123,7 @@ class CloudStrategy(StorageStrategy):
 
         default_columns = [
             "dataset_type", "dt", "id", "session_id", "step_id", "env_id",
-            "env_name", "agent_model", "job_id", "messages", "response",
+            "env_name", "agent_model", "job_id", "sub_job_id", "messages", "response",
             "chosen_trace", "rejected_trace", "ground_truth_answer",
             "reference_answer", "search_text", "step_reward", "reward", "meta_json",
             "tags", "blob_manifest", "is_terminal", "is_truncated",
@@ -1133,6 +1214,8 @@ class CloudStrategy(StorageStrategy):
         clauses: List[str] = []
         if query.job_id:
             clauses.append(f"job_id = '{_escape_sql_literal(query.job_id)}'")
+        if query.sub_job_id is not None:
+            clauses.append(f"sub_job_id = '{_escape_sql_literal(query.sub_job_id)}'")
         if query.session_id:
             clauses.append(f"session_id = '{_escape_sql_literal(query.session_id)}'")
         if query.session_ids:
@@ -1184,8 +1267,9 @@ class CloudStrategy(StorageStrategy):
         if self._enable_buffer:
             await self._stop_buffer()
 
-        if self.client and hasattr(self.client, 'close'):
-            self.client.close()
+        client = self.__dict__.pop("client", None)
+        if client is not None and hasattr(client, "close"):
+            client.close()
 
         if self.env_manager and hasattr(self.env_manager, 'close'):
             self.env_manager.close()

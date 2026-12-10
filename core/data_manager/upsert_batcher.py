@@ -105,12 +105,17 @@ class SessionStepUpsertBatcher:
     async def _flush(self, requests: List[_UpsertRequest]) -> None:
         # Complete rows use last-enqueued-wins semantics for duplicate keys.
         rows_by_key: Dict[tuple[str, str], Dict[str, Any]] = {}
-        for request in requests:
-            for row in request.rows:
-                key = (str(row["job_id"]), str(row["record_id"]))
-                rows_by_key[key] = row
-
         try:
+            for request in requests:
+                for row in request.rows:
+                    key = (str(row["job_id"]), str(row["record_id"]))
+                    previous = rows_by_key.get(key)
+                    if previous is not None and any(
+                        item.get("sub_job_id") not in (None, key[0]) for item in (previous, row)
+                    ):
+                        if any(previous.get(f) != row.get(f) for f in ("sub_job_id", "session_id", "created_at")):
+                            raise ValueError(f"conflicting sharded record identity for {key!r}")
+                    rows_by_key[key] = row
             await self._writer(list(rows_by_key.values()))
         except Exception as exc:
             log.exception(

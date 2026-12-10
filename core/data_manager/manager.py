@@ -118,6 +118,12 @@ class DataManager:
         """Clear backend-local session caches without changing persisted rows."""
         return await self._strategy.clear_session_cache(session_ids, job_id=job_id)
 
+    async def get_sub_job_ids(self, job_id: str) -> Optional[List[str]]:
+        return await self._strategy.get_sub_job_ids(job_id)
+
+    async def assert_landing_empty(self, job_id: str, sub_job_ids: List[str]) -> None:
+        await self._strategy.assert_landing_empty(job_id, sub_job_ids)
+
     async def mark_environment_finished(self, env_id: str, *, is_successed: Optional[bool] = None) -> int:
         """Mark one environment completed, including an evaluated result when supplied."""
         updates = {"finished": True}
@@ -217,9 +223,11 @@ class DataManager:
         session_ids: Optional[List[str]] = None,
         record_ids: Optional[List[str]] = None,
         job_id: Optional[str] = None,
+        sub_job_id: Optional[str] = None,
     ) -> int:
         return await self._strategy.delete_session_step_rows(SessionStepQuery(
             job_id=job_id or self.job_id,
+            sub_job_id=sub_job_id,
             session_ids=tuple(session_ids or ()),
             record_ids=tuple(record_ids or ()),
         ))
@@ -233,7 +241,8 @@ class DataManager:
         env_name: str,
         llm_model: str,
         group_id: str = "",
-        job_id: Optional[str] = None
+        job_id: Optional[str] = None,
+        sub_job_id: Optional[str] = None,
     ) -> SessionContext:
         """
         Create a new session context.
@@ -246,6 +255,7 @@ class DataManager:
             llm_model=llm_model,
             group_id=group_id,
             job_id=job_id or self.job_id,
+            sub_job_id=sub_job_id,
             start_time=time.perf_counter(),
         )
 
@@ -263,6 +273,9 @@ class DataManager:
         is_trainable: bool = False,
         dataset: Optional[Any] = None,
         reward: Optional[float] = None,
+        *,
+        record_id: Optional[str] = None,
+        created_at: Optional[int] = None,
     ) -> Optional[str]:
         """
         Record a single interaction step with full conversation history.
@@ -282,6 +295,9 @@ class DataManager:
             "llm_model": session.llm_model,
             "group_id": session.group_id,
             "job_id": session.job_id,
+            **({"sub_job_id": session.sub_job_id} if session.sub_job_id is not None else {}),
+            **({"record_id": record_id} if record_id is not None else {}),
+            **({"created_at": created_at} if created_at is not None else {}),
             "messages": messages,
             "request": request,
             "response": response,
@@ -315,6 +331,7 @@ class DataManager:
             session.message_history = list(messages)
             rows.append({
                 "record_id": step.get("record_id"),
+                **({"created_at": step["created_at"]} if "created_at" in step else {}),
                 "session_id": session.session_id,
                 "env_id": session.env_id,
                 "step_id": step.get("step_id", 0),
@@ -322,6 +339,7 @@ class DataManager:
                 "llm_model": session.llm_model,
                 "group_id": session.group_id,
                 "job_id": session.job_id,
+                **({"sub_job_id": session.sub_job_id} if session.sub_job_id is not None else {}),
                 "messages": messages,
                 "request": step.get("request"),
                 "response": step.get("response", ""),
@@ -382,6 +400,7 @@ class DataManager:
             "is_truncated", "is_session_completed",
         }
         if self.storage_type == "cloud":
+            identity_fields.add("sub_job_id")
             reward_fields.add("eval")
         normalized: List[Dict[str, Any]] = []
         seen_keys: set[tuple[str, str]] = set()
@@ -394,7 +413,7 @@ class DataManager:
             supplied = set(item) & reward_fields
             if not supplied:
                 raise ValueError("session-step patch requires at least one reward field")
-            if field_shape is not None and supplied != field_shape:
+            if self.storage_type != "cloud" and field_shape is not None and supplied != field_shape:
                 raise ValueError("session-step patches in one batch must use the same fields")
             field_shape = supplied
             item["job_id"] = str(item.get("job_id") or self.job_id)
@@ -422,6 +441,7 @@ class DataManager:
         session_id: str,
         *,
         job_id: Optional[str] = None,
+        sub_job_id: Optional[str] = None,
         record_id: Optional[str] = None,
         record_ids: Optional[List[str]] = None,
         step_id: Optional[int] = None,
@@ -434,6 +454,7 @@ class DataManager:
         """Return persisted rows for one session in the requested order."""
         return await self._strategy.list_session_step_rows(SessionStepQuery(
             job_id=job_id or self.job_id or None,
+            sub_job_id=sub_job_id,
             session_id=session_id,
             record_id=record_id,
             record_ids=tuple(record_ids or ()),
@@ -450,6 +471,7 @@ class DataManager:
         *,
         updates: Dict[str, Any],
         job_id: Optional[str] = None,
+        sub_job_id: Optional[str] = None,
         session_id: Optional[str] = None,
         session_ids: Optional[List[str]] = None,
         record_id: Optional[str] = None,
@@ -461,6 +483,7 @@ class DataManager:
         return await self._strategy.update_session_step_rows(
             SessionStepQuery(
                 job_id=job_id,
+                sub_job_id=sub_job_id,
                 session_id=session_id,
                 session_ids=tuple(session_ids or ()),
                 record_id=record_id,

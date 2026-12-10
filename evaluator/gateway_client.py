@@ -2,14 +2,66 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
 
 import httpx
 
+from core.data_manager.contracts import gateway_record_id
 from core.http.gateway_urls import job_sessions_url
 
 log = logging.getLogger("evaluator.gateway_client")
+
+
+@dataclass(frozen=True)
+class SessionCloseReceipt:
+    """A drained split session and the reward target reported by its gateway."""
+
+    job_id: str
+    session_id: str
+    sub_job_id: str
+    model: str
+    target_state: str
+    record_id: str | None = None
+    step_id: int | None = None
+    closed_at: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.closed_at is not None and (type(self.closed_at) is not int or self.closed_at <= 0):
+            raise ValueError("Invalid Gateway close timestamp")
+        if self.target_state in {"legacy", "none"} and self.record_id is None and self.step_id is None:
+            return
+        if self.target_state == "found" and type(self.step_id) is int and self.step_id >= 0:
+            if self.record_id == gateway_record_id(self.job_id, self.session_id, self.step_id, self.model):
+                return
+        raise RuntimeError(f"Unconfirmed Gateway target for session {self.session_id!r}: {self.target_state!r}")
+
+    @classmethod
+    def from_response(
+        cls, response: dict[str, Any], *, job_id: str, session_id: str,
+        sub_job_id: str, model: str, gateway_owner_id: str | None = None,
+    ) -> SessionCloseReceipt:
+        if gateway_owner_id is not None and response.get("gateway_owner_id") != gateway_owner_id:
+            raise ValueError("Gateway close response does not match the registered Gateway owner")
+        if (response.get("status") != "closed" or response.get("completion_mode") == "abort"
+                or response.get("drained") is not True
+                or response.get("telemetry_status") != "flushed" or response.get("client_timed_out")):
+            raise RuntimeError(f"Gateway did not confirm a drained session {session_id!r}")
+        identity = dict(job_id=job_id, session_id=session_id, sub_job_id=sub_job_id, model=model)
+        closed_at = response.get("closed_at")
+        if "target_state" not in response:
+            if any(response.get(key, value) != value for key, value in identity.items()):
+                raise ValueError("Gateway close response does not match the assigned session")
+            return cls(**identity, target_state="legacy", closed_at=closed_at)
+        if any(response.get(key) != value for key, value in identity.items()):
+            raise ValueError("Gateway close receipt does not match the assigned session")
+        if response["target_state"] not in ("found", "none"):
+            raise RuntimeError(f"Gateway reward target is unknown for {session_id!r}")
+        return cls(
+            **identity, target_state=response["target_state"], record_id=response.get("record_id"),
+            step_id=response.get("step_id"), closed_at=closed_at,
+        )
 
 
 class GatewayClient:
@@ -38,11 +90,17 @@ class GatewayClient:
         session_id: str,
         reason: str,
         completion_mode: str = "complete",
+        *, model: str | None = None, gateway_owner_id: str | None = None,
     ) -> dict[str, Any]:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.close_timeout_s
         attempt = 0
         last_error: Exception | None = None
+        body = {"reason": reason, "completion_mode": completion_mode}
+        if model is not None:
+            body["model"] = model
+        if gateway_owner_id is not None:
+            body["gateway_owner_id"] = gateway_owner_id
         while True:
             remaining = deadline - loop.time()
             if remaining <= 0:
@@ -64,7 +122,7 @@ class GatewayClient:
                 request_timeout = min(self.timeout_s, remaining)
                 response = await self._client.post(
                     f"{self._session_url(session_id)}/close",
-                    json={"reason": reason, "completion_mode": completion_mode},
+                    json=body,
                     timeout=httpx.Timeout(request_timeout),
                 )
                 response.raise_for_status()
@@ -99,26 +157,39 @@ class GatewayClient:
         step_id = payload.get("step_id") if isinstance(payload, dict) else None
         return int(step_id) if step_id is not None else None
 
-    async def get_session_status(self, session_id: str) -> dict[str, Any] | None:
-        response = await self._client.get(self._session_url(session_id))
+    async def get_session_status(
+        self, session_id: str, *, gateway_owner_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        response = await self._client.get(
+            self._session_url(session_id),
+            **({"params": {"gateway_owner_id": gateway_owner_id}} if gateway_owner_id else {}),
+        )
         if response.status_code == 404:
             return None
         response.raise_for_status()
         return response.json()
 
-    async def clear_session_cache(self, session_ids: list[str]) -> dict[str, Any]:
+    async def clear_session_cache(
+        self, session_ids: list[str], *, gateway_owner_id: str | None = None,
+    ) -> dict[str, Any]:
         if not session_ids:
             return {"session_ids": [], "removed": {}}
+        payload: dict[str, Any] = {"session_ids": session_ids}
+        if gateway_owner_id is not None:
+            payload["gateway_owner_id"] = gateway_owner_id
         response = await self._client.post(
             f"{self.gateway_base_url}/cache/cleanup",
-            json={"session_ids": session_ids},
+            json=payload,
         )
         response.raise_for_status()
         return response.json()
 
-    async def clean_session(self, session_id: str) -> dict[str, Any]:
+    async def clean_session(
+        self, session_id: str, *, gateway_owner_id: str | None = None,
+    ) -> dict[str, Any]:
         response = await self._client.post(
             f"{self._session_url(session_id)}/clean",
+            **({"params": {"gateway_owner_id": gateway_owner_id}} if gateway_owner_id else {}),
         )
         response.raise_for_status()
         return response.json()

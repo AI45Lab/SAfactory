@@ -32,6 +32,15 @@ def parse_simulation_args(argv: Sequence[str] | None = None) -> argparse.Namespa
     parser.add_argument("--agent-root", type=str, default="env", help="Directory scanned for agent YAML configs")
     parser.add_argument("--storage-type", type=str, default="sqlite", choices=["sqlite", "cloud"])
     parser.add_argument(
+        "--sub-job-size", type=int, metavar="NUM",
+        help="Target sessions per Cloud landing shard, up to 128 shards per job. Keep SAFACTORY_RESULTS_ROOT "
+             "on a shared persistent filesystem supporting locks and hard links "
+             "(default: --resume-clean-files-root or results/).",
+    )
+    parser.add_argument("--resume-workers-stopped", action="store_true",
+                        help="Confirm the previous launcher and runners have stopped. When changing "
+                             "Gateway owners, also isolate the old Gateway and all in-flight writes.")
+    parser.add_argument(
         "--db-path",
         type=str,
         default=None,

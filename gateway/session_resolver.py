@@ -94,6 +94,7 @@ class SessionResolver:
         job_id: str,
         reason: str = "gateway_close",
         completion_mode: str = "complete",
+        retry_abort: bool = False,
     ) -> tuple[GatewaySessionBinding, bool]:
         now = _utcnow()
         async with self._lock:
@@ -110,7 +111,7 @@ class SessionResolver:
                     first_seen_at=now,
                 )
                 self._bindings[session_id] = binding
-            started = binding.begin_close(reason, completion_mode, now)
+            started = binding.begin_close(reason, completion_mode, now, retry_abort=retry_abort)
             return binding, started
 
     async def finish_close_session(
@@ -152,6 +153,7 @@ class SessionResolver:
                 "status": binding.status,
                 "last_model": binding.model,
                 "job_id": binding.job_id,
+                **({"sub_job_id": binding.sub_job_id} if binding.sub_job_id else {}),
                 "env_name": binding.env_name,
                 "group_id": binding.group_id,
                 "upstream_base_url": binding.upstream_base_url,
@@ -187,6 +189,7 @@ class SessionResolver:
                 session_id
                 for session_id, binding in self._bindings.items()
                 if binding.status != "closing"
+                and binding.sub_job_id is None
                 and binding.active_request_count <= 0
                 and binding.active_stream_count <= 0
                 and binding.last_seen_at.timestamp() < cutoff_ts
