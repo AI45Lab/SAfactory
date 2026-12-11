@@ -414,11 +414,10 @@ bundle loader 处理完毕。
 
 ## 11. 一个 job 混跑多个 S3 交付
 
-`environments` 可以写多条 `env_name: harbor` 的条目；`dataset`、`bundle_source.profile`、
-`harbor_template` 都按条目生效。每个交付的 `bin/`、`shared-images/` 不同时，在
-`env_params.bundle_volumes` 里声明对应的 AFS subPath；launcher 创建该条目的 Sandbox 时
-会覆盖 start config 里的两个只读卷。没有写 `bundle_volumes` 的条目继续使用 start config
-的默认值。
+`environments` 可以写多条 `env_name: harbor`，`dataset`、`bundle_source.profile`、`harbor_template`
+都按条目生效。交付的 `bin/`、`shared-images/` 不同时，在 `env_params.bundle_volumes` 里给出 AFS
+subPath，launcher 会覆盖 start config 的两个只读卷；不写则用 start config 的默认值。它只对
+`bundle_source.type: s3` 的 harbor 条目生效，写在别处会在创建 Sandbox 前报错。
 
 ```yaml
 environments:
@@ -426,65 +425,39 @@ environments:
     dataset: ./datasets/a.jsonl
     env_params:
       bundle_source: {type: s3, profile: delivery-a}
-      bundle_volumes:
-        bin: harbor_delivery/a/bin
-        shared_images: harbor_delivery/a/shared-images
-      harbor_template: /opt/safactory-harbor/templates/harbor_a_job.s3.sandbox.yaml
-  - env_name: harbor
-    dataset: ./datasets/b.jsonl
-    env_params:
-      bundle_source: {type: s3, profile: delivery-b}
-      bundle_volumes:
-        bin: harbor_delivery/b/bin
-        shared_images: harbor_delivery/b/shared-images
-      harbor_template: /opt/safactory-harbor/templates/harbor_b_job.s3.sandbox.yaml
+      bundle_root: /work/safactory/harbor-bundle
+      image_load_mode: task
+      bundle_volumes: {bin: harbor_delivery/a/bin, shared_images: harbor_delivery/a/shared-images}
+      harbor_template: /opt/safactory-harbor/templates/harbor_claudecode_job.s3.sandbox.yaml
+  # 交付 B 同理，换 dataset、profile、bundle_volumes（必要时换模板）。
 ```
 
-start config 的 `sandbox.embedded_files` 要投递用到的所有模板，`volumes` 里的默认 subPath
-仍需保留。多个条目必须使用同一个 `env_image`；`sandbox.command_timeout_s` 和
-`lifecycle_minutes` 按所有条目里的最大值配置。
-
-`bundle_volumes` 只在 launcher 分配 Sandbox 时读取，不会进入 runner，也不改变容器内
-路径；它必须和 `bundle_source.type: s3` 一起出现，`bin` 与 `shared_images` 必须是两个
-不同的相对 AFS subPath。写错组合、缺 `bundle_source`、或在非 `harbor` 环境上声明它，
-launcher 会在创建 Sandbox 前直接报错，而不是回落到 start config 的默认卷。
-
-每条 dataset 记录展开后都有自己的 config 序号，`group_id` 由
-`env_name + config 序号 + task_idx` 生成，因此不同数据集里相同 `task_idx` 的任务不会在
-`--stop-after-success-score` 下互相提前结束。
-
-可直接复制的例子：
-
-- [example/harbor_mixed_datasets_config.s3.sandbox.yaml](example/harbor_mixed_datasets_config.s3.sandbox.yaml)
-  + [example/harbor_mixed_datasets_start.s3.sandbox.yaml](example/harbor_mixed_datasets_start.s3.sandbox.yaml)
-  —— 两个 S3 交付混跑，每个块用自己的 `bundle_volumes` 和 job 模板。
+所有条目共用一个 `env_image`；`command_timeout_s`、`lifecycle_minutes` 取各条目的最大值；用到的
+模板都要在 start config 的 `embedded_files` 里投递。`group_id` 包含展开后的配置序号，不同数据集里
+相同 `task_idx` 的任务不会在 `--stop-after-success-score` 下互相提前结束。完整示例：
+[example/harbor_mixed_datasets_config.s3.sandbox.yaml](example/harbor_mixed_datasets_config.s3.sandbox.yaml)，
+start config 用 [example/harbor_claudecode_start.s3.sandbox.yaml](example/harbor_claudecode_start.s3.sandbox.yaml)。
 
 ## 12. 一个 job 混跑多个 agent harness
 
-agent 身份完全由 job 模板决定（`agents[0].name`），所以混 harness 和混数据集用的是同一个
-机制：每块写自己的 `env_params.harbor_template`。三份模板的 verifier 和 build 超时倍数
-当前一致，换 harness 不需要改这两段。
+每块写自己的 `env_params.harbor_template` 即可，agent 由模板的 `agents[0].name` 决定。两个前提：
 
-两个硬性前提：
+1. `<bundle_root>/bin` 只有一个挂载点，所用 harness 的二进制都要放在里面，且版本与各自模板的
+   `agents[0].kwargs.version` 一致，否则 Harbor 会联网安装 CLI，Sandbox 无公网时失败。
+2. 各 harness 请求里的 `model` 必须等于 `--llm-model`（这几份模板里即 `agents[0].model_name`），
+   否则收尾不会把该 episode 标为 `is_session_completed`，RL 取数会漏掉它。即同一模型、不同 harness。
 
-1. `<bundle_root>/bin` 是**单个**挂载点，三个二进制必须同时放在同一个 bin 目录里，且版本与
-   各自模板的 `agents[0].kwargs.version` 一致（claude `2.1.287`、codex `0.147.0`、
-   opencode `1.19.5`）。因此混 harness 不需要 `bundle_volumes`。版本不一致时 Harbor 会联网
-   安装 CLI，Sandbox 无公网则 `agent_setup` 失败。
-2. 三份模板的 `agents[0].model_name` 必须完全一致。收尾按 `--llm-model` 过滤轨迹行，而轨迹
-   行的 `llm_model` 取自模板里的 `model_name`；两者字符串不等时该 episode 的轨迹行不会被标记
-   `is_session_completed`，RL 取数（`is_terminal AND is_session_completed`）会静默漏掉它。
-   `--llm-model` 是 job 级参数，一个 job 一个值，所以要求的是**同一模型、不同 harness**。
+start config 用 `example/harbor_claudecode_start.s3.sandbox.yaml`，在 `sandbox.embedded_files` 里补上：
 
-可直接复制的例子：
+```yaml
+    - source: ./templates/harbor_codex_job.s3.sandbox.yaml
+      target: /opt/safactory-harbor/templates/harbor_codex_job.s3.sandbox.yaml
+    - source: ./templates/harbor_opencode_job.s3.sandbox.yaml
+      target: /opt/safactory-harbor/templates/harbor_opencode_job.s3.sandbox.yaml
+    - source: ./templates/codex/models.json
+      target: /opt/safactory-harbor/codex-config/models.json
+```
 
-- [example/harbor_mixed_agents_config.s3.sandbox.yaml](example/harbor_mixed_agents_config.s3.sandbox.yaml)
-  + [example/harbor_mixed_agents_start.s3.sandbox.yaml](example/harbor_mixed_agents_start.s3.sandbox.yaml)
-  —— claude-code 与 codex 混跑；opencode 块默认注释，原因见文件内说明。
-
-### 12.1 按块标记 harness
-
-混跑时 `job_id` 只有一个。要区分各块产出，在每个 environment 块写 `harness`（取模板的
-`agents[0].name`，如 `claude-code` / `codex` / `opencode`），该值会写进每条轨迹行的 `harness`
-列，可直接 `WHERE harness = 'codex'` 过滤；不写则为 NULL。`tags` 和 SDK 统计看板仍按
-`job_id` 前几段计算，不读这一列。
+每块再写 `harness: <agents[0].name>`，该值会写进云存储轨迹行的 `harness` 列（SQLite 不落这一列），
+可用 `WHERE harness = 'codex'` 区分；不写为 NULL。`tags` 和 SDK 统计看板仍按 `job_id` 计算。
+完整示例：[example/harbor_mixed_agents_config.s3.sandbox.yaml](example/harbor_mixed_agents_config.s3.sandbox.yaml)。

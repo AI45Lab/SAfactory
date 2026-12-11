@@ -58,71 +58,32 @@ def _validate_harbor_s3_volumes(bundle_root: Any, cfg: Mapping[str, Any]) -> Non
             raise RuntimeConfigurationError("Harbor S3 volumes must use relative AFS subPaths")
 
 
-def _with_bundle_volumes(cfg: Mapping[str, Any], env_params: Mapping[str, Any]) -> Dict[str, Any]:
-    overrides = env_params.get("bundle_volumes")
-    if overrides is None:
-        return dict(cfg)
-    if not isinstance(overrides, Mapping) or set(overrides) != {"bin", "shared_images"}:
-        raise RuntimeConfigurationError(
-            "env_params.bundle_volumes must contain exactly bin and shared_images"
-        )
-    if any(not isinstance(overrides[key], str) or not overrides[key].strip() for key in overrides):
-        raise RuntimeConfigurationError("env_params.bundle_volumes values must be non-empty strings")
-    # Two mounts sharing one subPath passes validation but is always a mistake:
-    # bin would shadow shared-images (or the reverse) inside the Sandbox.
-    if PurePosixPath(overrides["bin"]) == PurePosixPath(overrides["shared_images"]):
-        raise RuntimeConfigurationError(
-            "env_params.bundle_volumes bin and shared_images must point at different subPaths"
-        )
-    root = str(env_params.get("bundle_root") or "").rstrip("/")
-    if not root.startswith("/"):
-        raise RuntimeConfigurationError("env_params.bundle_root is required for bundle_volumes")
-    targets = {
-        PurePosixPath(f"{root}/bin"): overrides["bin"],
-        PurePosixPath(f"{root}/shared-images"): overrides["shared_images"],
-    }
-    volumes = [dict(volume) for volume in cfg["volumes"]]
-    replaced = 0
-    for volume in volumes:
-        # _validate_harbor_s3_volumes compares mountPaths as PurePosixPath, so a
-        # trailing slash is tolerated there; compare the same way or the override
-        # fails with a message that points at nothing.
-        mount_path = PurePosixPath(str(volume.get("mountPath") or ""))
-        if mount_path in targets:
-            volume["subPath"] = str(targets[mount_path])
-            replaced += 1
-    if replaced != 2:
-        raise RuntimeConfigurationError(
-            "bundle_volumes requires <bundle_root>/bin and <bundle_root>/shared-images mounts"
-        )
-    return {**cfg, "volumes": volumes}
-
-
 def _resolve_harbor_volumes(
     cfg: Mapping[str, Any], env_name: str, env_params: Mapping[str, Any],
 ) -> Dict[str, Any]:
-    """Apply per-row bundle volume overrides for a Harbor S3 episode.
-
-    ``bundle_volumes`` is launcher-side state: it is only meaningful together
-    with an S3 ``bundle_source``. Any other combination is rejected instead of
-    silently mounting the start config's default subPaths.
-    """
+    """Apply a Harbor S3 row's ``bundle_volumes`` to the start config's input mounts."""
     source = env_params.get("bundle_source")
-    harbor_s3 = (
-        str(env_name) == "harbor"
-        and isinstance(source, Mapping)
-        and source.get("type") == "s3"
-    )
-    if harbor_s3:
-        resolved = _with_bundle_volumes(cfg, env_params)
-        _validate_harbor_s3_volumes(env_params.get("bundle_root"), resolved)
-        return resolved
-    if env_params.get("bundle_volumes") is not None:
-        raise RuntimeConfigurationError(
-            "env_params.bundle_volumes requires env_name 'harbor' with "
-            "env_params.bundle_source.type 's3'"
-        )
-    return dict(cfg)
+    overrides = env_params.get("bundle_volumes")
+    if not (env_name == "harbor" and isinstance(source, Mapping) and source.get("type") == "s3"):
+        if overrides is not None:
+            raise RuntimeConfigurationError("env_params.bundle_volumes requires a Harbor S3 bundle_source")
+        return dict(cfg)
+    root = env_params.get("bundle_root")
+    _validate_harbor_s3_volumes(root, cfg)
+    if overrides is None:
+        return dict(cfg)
+    if not isinstance(overrides, Mapping) or set(overrides) != {"bin", "shared_images"}:
+        raise RuntimeConfigurationError("env_params.bundle_volumes must contain exactly bin and shared_images")
+    subpaths = {
+        PurePosixPath(root, "bin"): overrides["bin"],
+        PurePosixPath(root, "shared-images"): overrides["shared_images"],
+    }
+    resolved = {**cfg, "volumes": [
+        {**volume, "subPath": subpaths.get(PurePosixPath(str(volume.get("mountPath") or "")), volume.get("subPath"))}
+        for volume in cfg["volumes"]
+    ]}
+    _validate_harbor_s3_volumes(root, resolved)
+    return resolved
 
 
 def sandbox_results_setup_command(result_dir: str) -> str:
