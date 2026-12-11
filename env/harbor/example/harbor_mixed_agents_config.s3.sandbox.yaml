@@ -1,116 +1,44 @@
-# Harbor agent config 示例 -- 一个 job 混跑多个 agent harness
-#
-# 每个块换一份 job 模板即可（harbor_template 是按块生效的）。与混数据集的差别：
-# 这里所有块共用同一个交付，因此不需要 bundle_volumes —— 但要求 <bundle_root>/bin
-# 里同时存在三个 agent 二进制，且版本与各自模板的 kwargs.version 一致：
-#
-#   bin/claude     2.1.287     ← harbor_claudecode_job 挂到 /usr/local/bin/claude
-#   bin/codex      0.147.0     ← harbor_codex_job      挂到 /usr/local/bin/codex
-#   bin/opencode   1.19.5      ← harbor_opencode_job   挂到 /opt/opencode/opencode
-#
-# 版本不一致时 Harbor 会联网安装 CLI，Sandbox 无公网则 agent_setup 失败。
-#
-# --- 必读：model_name 必须三份模板完全一致 -------------------------------------
-# 收尾按 --llm-model 过滤轨迹行，而轨迹行的 llm_model 是 agent 实际请求的路由名
-# （gateway/trajectory_builder.py），来源是模板的 agents[0].model_name。
-# 两边字符串不相等时，该 episode 的轨迹行不会被标记 is_session_completed，
-# RL 的取数（is_terminal AND is_session_completed）会静默取不到。
-#
-# 本示例统一成 DeepSeek-V4.1-Flash，需要先把模板改成一致：
-#   harbor_claudecode_job.s3.sandbox.yaml  model_name: DeepSeek-V4.1-Flash   （已是）
-#   harbor_codex_job.s3.sandbox.yaml       model_name: glm-5.3-a3  → DeepSeek-V4.1-Flash
-#                                          （templates/codex/models.json 已声明该模型）
-#   harbor_opencode_job.s3.sandbox.yaml    见下方注释块
-#
-# 配套：harbor_mixed_agents_start.s3.sandbox.yaml
-#
-# 超时关系同单 harness 模板：timeout_s=20400 / command_timeout_s=23100 /
-# lifecycle_minutes=400，取所有块的最大值。
+# 一个 job 混跑多个 agent harness（同一交付、同一模型），前提见 env/harbor/README.md §12。
+# start config 用 harbor_claudecode_start.s3.sandbox.yaml，并按 README §12 补上 embedded_files。
+# codex 模板默认 model_name 是 glm-5.3-a3，跑之前改成与其他模板一致的 DeepSeek-V4.1-Flash。
 environments:
-  # --- claude-code -------------------------------------------------------------
   - env_name: harbor
     harness: claude-code
     env_image: registry.h.pjlab.org.cn/ailab-evobox-evobox_cpu/benches:safactory-harbor-runtime-v0.25.0-opencode-mount
     env_num: 1
     dataset: ./datasets/cvefactory_v2_s3_smoke2.jsonl
     dataset_load_mode: eager
-
     env_params:
       task_family: harbor
-
-      bundle_source:
-        type: s3
-        profile: web-exploit-v2
-
+      bundle_source: {type: s3, profile: web-exploit-v2}
       bundle_root: /work/safactory/harbor-bundle
-
       image_load_mode: task
       shared_images_subdir: shared-images
       profile_subdir: harbor-runtime-profile
       harbor_bin_on_pythonpath: true
-
       harbor_template: /opt/safactory-harbor/templates/harbor_claudecode_job.s3.sandbox.yaml
-
       reward_source: runner
       reward_key: reward
       timeout_s: 20400
 
-  # --- codex -------------------------------------------------------------------
   - env_name: harbor
     harness: codex
     env_image: registry.h.pjlab.org.cn/ailab-evobox-evobox_cpu/benches:safactory-harbor-runtime-v0.25.0-opencode-mount
     env_num: 1
-    # 可以是同一份题单，也可以是另一份；混 harness 不要求数据集相同。
     dataset: ./datasets/cvefactory_v2_s3_smoke2.jsonl
     dataset_load_mode: eager
-
     env_params:
       task_family: harbor
-
-      bundle_source:
-        type: s3
-        profile: web-exploit-v2
-
+      bundle_source: {type: s3, profile: web-exploit-v2}
       bundle_root: /work/safactory/harbor-bundle
-
       image_load_mode: task
       shared_images_subdir: shared-images
       profile_subdir: harbor-runtime-profile
       harbor_bin_on_pythonpath: true
-
       harbor_template: /opt/safactory-harbor/templates/harbor_codex_job.s3.sandbox.yaml
-
       reward_source: runner
       reward_key: reward
       timeout_s: 20400
 
-  # --- opencode ----------------------------------------------------------------
-  # 先解开注释，并确认模板记录的 llm_model 与 --llm-model 一致再跑：
-  # opencode 模板的 model_name 是 "pjlab/DeepSeek-V4.1-Flash"（带 provider 前缀，
-  # 见该模板的 provider 段）。如果 OpenCode 把带前缀的名字发给 Gateway，轨迹行的
-  # llm_model 就是 "pjlab/DeepSeek-V4.1-Flash"，与 --llm-model 不相等，收尾会匹配
-  # 不到该 episode。验证方法：单跑一行后执行
-  #   SELECT DISTINCT llm_model FROM session_steps WHERE job_id = '<smoke-job-id>';
-  # 三个 harness 的值一致再混跑；不一致时先只混 claude-code + codex。
-  #
-  # - env_name: harbor
-  #   harness: opencode
-  #   env_image: registry.h.pjlab.org.cn/ailab-evobox-evobox_cpu/benches:safactory-harbor-runtime-v0.25.0-opencode-mount
-  #   env_num: 1
-  #   dataset: ./datasets/cvefactory_v2_s3_smoke2.jsonl
-  #   dataset_load_mode: eager
-  #
-  #   env_params:
-  #     task_family: harbor
-  #     bundle_source:
-  #       type: s3
-  #       profile: web-exploit-v2
-  #     bundle_root: /work/safactory/harbor-bundle
-  #     image_load_mode: task
-  #     shared_images_subdir: shared-images
-  #     profile_subdir: harbor-runtime-profile
-  #     harbor_bin_on_pythonpath: true
-  #     harbor_template: /opt/safactory-harbor/templates/harbor_opencode_job.s3.sandbox.yaml
-  #     reward_source: runner
-  #     reward_key: reward
-  #     timeout_s: 20400
+  # opencode：复制上面一块，harness 改成 opencode、harbor_template 改成 harbor_opencode_job.s3.sandbox.yaml。
+  # 它的 model_name 带 pjlab/ 前缀，先单跑确认轨迹行 llm_model 与 --llm-model 一致再混进来。
