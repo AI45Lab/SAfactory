@@ -159,15 +159,15 @@ environments:
 | `dataset_load_mode` | no | `eager` by default. `parquet_row_ref` stores lightweight row references for parquet files. |
 | `dataset_columns` | no | Optional parquet column allowlist. With `parquet_row_ref`, only these columns are materialized for the runtime. |
 | `env_params` | no | Public parameters passed to the runtime in `SimulationStartRequest.env_params`. |
-| `harness` | no | Harness label for this block (e.g. `codex`). Written to each trajectory row's `harness` column; never sent to the agent. |
+| `harness` | no | Harness label for this block (e.g. `codex`). Written to the `harness` column of cloud trajectory rows; never sent to the agent. |
 
 For each dataset item, Safactory sets:
 
 - `env_params.dataset` to the dataset row.
 - internal metadata with config path, dataset path, dataset name, and load mode.
-- a deterministic `group_id` based on `env_name`, the config block's index, and
-  task index. Two `environments` entries that share an `env_name` therefore keep
-  separate groups even when their `task_idx` values collide.
+- a deterministic `group_id` based on `env_name`, the expanded config index
+  (one per dataset row), and task index, so rows from different `environments`
+  entries never share a group; `env_num` replicas of a row do.
 
 ## Agent Start Config YAML
 

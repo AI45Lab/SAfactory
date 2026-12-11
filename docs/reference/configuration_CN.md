@@ -159,14 +159,14 @@ environments:
 | `dataset_load_mode` | 否 | 默认 `eager`。`parquet_row_ref` 为 parquet 文件保存轻量 row reference。 |
 | `dataset_columns` | 否 | 可选的 parquet 列白名单。使用 `parquet_row_ref` 时，仅向 runtime 物化这些列。 |
 | `env_params` | 否 | 通过 `SimulationStartRequest.env_params` 传给 runtime 的公开参数。 |
-| `harness` | 否 | 该块的 harness 标签（如 `codex`）。写进每条轨迹行的 `harness` 列，不会传给 agent。 |
+| `harness` | 否 | 该块的 harness 标签（如 `codex`）。写进云存储轨迹行的 `harness` 列，不会传给 agent。 |
 
 每个 dataset item 会被处理为：
 
 - `env_params.dataset` 设置为 dataset 行。
 - 注入 config path、dataset path、dataset name 和 load mode 等内部元数据。
-- 基于 `env_name`、config 块序号和 task index 生成确定性的 `group_id`。共用同一个
-  `env_name` 的两个 `environments` 条目即使 `task_idx` 相同，也会分属不同的组。
+- 基于 `env_name`、展开后的配置序号（每条 dataset 记录一个）和 task index 生成确定性的
+  `group_id`，不同 `environments` 条目的记录不会同组；同一记录的 `env_num` 副本共用一组。
 
 ## Agent Start Config YAML
 
