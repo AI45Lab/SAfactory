@@ -58,6 +58,34 @@ def _validate_harbor_s3_volumes(bundle_root: Any, cfg: Mapping[str, Any]) -> Non
             raise RuntimeConfigurationError("Harbor S3 volumes must use relative AFS subPaths")
 
 
+def _resolve_harbor_volumes(
+    cfg: Mapping[str, Any], env_name: str, env_params: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Apply a Harbor S3 row's ``bundle_volumes`` to the start config's input mounts."""
+    source = env_params.get("bundle_source")
+    overrides = env_params.get("bundle_volumes")
+    if not (env_name == "harbor" and isinstance(source, Mapping) and source.get("type") == "s3"):
+        if overrides is not None:
+            raise RuntimeConfigurationError("env_params.bundle_volumes requires a Harbor S3 bundle_source")
+        return dict(cfg)
+    root = env_params.get("bundle_root")
+    _validate_harbor_s3_volumes(root, cfg)
+    if overrides is None:
+        return dict(cfg)
+    if not isinstance(overrides, Mapping) or set(overrides) != {"bin", "shared_images"}:
+        raise RuntimeConfigurationError("env_params.bundle_volumes must contain exactly bin and shared_images")
+    subpaths = {
+        PurePosixPath(root, "bin"): overrides["bin"],
+        PurePosixPath(root, "shared-images"): overrides["shared_images"],
+    }
+    resolved = {**cfg, "volumes": [
+        {**volume, "subPath": subpaths.get(PurePosixPath(str(volume.get("mountPath") or "")), volume.get("subPath"))}
+        for volume in cfg["volumes"]
+    ]}
+    _validate_harbor_s3_volumes(root, resolved)
+    return resolved
+
+
 def sandbox_results_setup_command(result_dir: str) -> str:
     """Create a shared results directory and verify it using this instance's UID."""
     path = Path(result_dir)
@@ -238,10 +266,9 @@ class SandboxClusterBackend(ClusterBackend):
         env_params: Dict[str, Any],
         group_id: str,
     ) -> PoolEntry:
-        cfg = self._config_for_env(env_name)
-        source = env_params.get("bundle_source")
-        if env_name == "harbor" and isinstance(source, Mapping) and source.get("type") == "s3":
-            _validate_harbor_s3_volumes(env_params.get("bundle_root"), cfg)
+        cfg = _resolve_harbor_volumes(
+            self._config_for_env(env_name), env_name, env_params,
+        )
         run_command = str(cfg.get("run_command") or "").strip()
         if not run_command:
             raise ValueError(f"Sandbox run_command is required for agent {env_name!r}")

@@ -1,0 +1,48 @@
+# 一个 job 混跑两个 S3 交付（同一个 harness），说明见 env/harbor/README.md §11。
+# start config 直接用 harbor_claudecode_start.s3.sandbox.yaml；超时取值同 harbor_claudecode_config。
+environments:
+  # --- 交付 A：web-exploit v2 ---
+  - env_name: harbor
+    env_image: registry.h.pjlab.org.cn/ailab-evobox-evobox_cpu/benches:safactory-harbor-runtime-v0.25.0-opencode-mount
+    env_num: 1
+    dataset: ./datasets/cvefactory_v2_s3_smoke2.jsonl
+    dataset_load_mode: eager
+    env_params:
+      task_family: harbor
+      bundle_source: {type: s3, profile: web-exploit-v2}
+      bundle_root: /work/safactory/harbor-bundle
+      # 覆盖 start config 里两个只读卷的 AFS subPath；同一交付只换题单时删掉。
+      bundle_volumes:
+        bin: harbor_delivery/v2/bin
+        shared_images: harbor_delivery/v2/shared-images
+      image_load_mode: task
+      shared_images_subdir: shared-images
+      profile_subdir: harbor-runtime-profile
+      harbor_bin_on_pythonpath: true
+      harbor_template: /opt/safactory-harbor/templates/harbor_claudecode_job.s3.sandbox.yaml
+      reward_source: runner
+      reward_key: reward
+      timeout_s: 20400
+
+  # --- 交付 B：CVE 靶场 v3 ---
+  - env_name: harbor
+    env_image: registry.h.pjlab.org.cn/ailab-evobox-evobox_cpu/benches:safactory-harbor-runtime-v0.25.0-opencode-mount
+    env_num: 1
+    dataset: ./datasets/cvefactory_v3_s3_all.jsonl
+    dataset_load_mode: eager
+    env_params:
+      task_family: harbor
+      bundle_source: {type: s3, profile: cve-v3-20261130}
+      bundle_root: /work/safactory/harbor-bundle
+      bundle_volumes:
+        bin: harbor_delivery/v3/bin
+        shared_images: harbor_delivery/v3/shared-images
+      image_load_mode: task
+      shared_images_subdir: shared-images
+      profile_subdir: harbor-runtime-profile
+      harbor_bin_on_pythonpath: true
+      # verifier 或 build 超时倍数不同的交付，换成自己的模板，并在 start config 的 embedded_files 里投递。
+      harbor_template: /opt/safactory-harbor/templates/harbor_claudecode_job.s3.sandbox.yaml
+      reward_source: runner
+      reward_key: reward
+      timeout_s: 20400

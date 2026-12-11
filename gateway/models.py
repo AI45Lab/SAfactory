@@ -34,6 +34,7 @@ class GatewaySessionBinding:
     truncated_models: dict[str, str] = field(default_factory=dict)
     stop_response_sent_models: set[str] = field(default_factory=set)
     dataset: Any = None
+    harness: str | None = None
     environment_checked: bool = False
     environment_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
 

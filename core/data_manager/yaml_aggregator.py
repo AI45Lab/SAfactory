@@ -259,7 +259,7 @@ def _expand_environment_rows(
             raise ValueError(
                 f"env_num must be a positive integer, got {env_num!r} for env '{env_name}'"
             )
-        group_id = str(uuid.uuid5(uuid.NAMESPACE_OID, f"{env_name}:{task_idx}"))
+        group_id = str(uuid.uuid5(uuid.NAMESPACE_OID, f"{env_name}:{index}:{task_idx}"))
         for replica in range(env_num):
             target = replica_rounds[replica] if repeat_dataset_sequence else rows
             target.append({
