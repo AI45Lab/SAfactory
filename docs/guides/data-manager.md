@@ -1,8 +1,6 @@
 # Data Manager
 
-Safactory records task rows and session rows through `core.data_manager`. The default local backend is SQLite at `sqlite://env_trajs.db`; cloud mode delegates to `wt-data-gateway` defaults.
-
-The storage boundary is intentionally narrow: Gateway constructs trajectory rows and drains/flushes them on session close, Evaluator classifies rows and upserts final rewards, Manager handles the unevaluated-session fallback, and SQLite/Cloud strategies only perform row persistence. YAML aggregation and message-image persistence remain in `core.data_manager`.
+Safactory v2 records task environment rows and trajectory session rows through `core.data_manager`. The default local backend is SQLite (`sqlite://env_trajs.db`); `cloud` mode uses `wt-data-platform-sdk` with GPFS (`landing` / `env-config`) and S3 (`serving`) three-role URIs—see [Cloud (GPFS + S3) + LanceDB Storage](S3+LanceDB-storage.md).
 
 For SQLite, keep these values identical:
 
@@ -23,7 +21,7 @@ storage_config:
 | Backend | Use | Notes |
 |---------|-----|-------|
 | `sqlite` | Local development, smoke tests, single-machine evaluation. | Self-contained DB file. Gateway and launcher must share the same URI. |
-| `cloud` | Cluster/RJob runs. | `--db-path` is ignored. Uses `wt-data-gateway` default database URIs and tables. |
+| `cloud` | Cluster / RJob / Sandbox runs. | `--db-path` is ignored. Uses `wt-data-platform-sdk` with `WT_SDK_LANDING_DB_URI`, `WT_SDK_SERVING_DB_URI`, `WT_SDK_ENV_CONFIG_DB_URI`, and `WT_SDK_PROFILE` (`test` -> `landing_test` / `env_test`; `production` -> `wt_landing`). |
 
 Buffered writes are enabled by default. Disable with `--disable-buffer` when debugging write ordering.
 
@@ -83,19 +81,6 @@ The row type is usually determined by `meta_json.event_type` and `is_trainable`.
 | Runtime/direct step | no special event type | `true` when recorded as trainable | Custom runtimes or data manager callers. |
 
 The evaluator and RL Buffer Server intentionally ignore non-trainable event rows.
-
-## Dataset Expansion
-
-`core.data_manager.load_yaml` expands each agent config as follows:
-
-1. Load `environments`.
-2. Load the optional dataset file.
-3. For each dataset row, copy `env_params`.
-4. Set `env_params.dataset` to that row.
-5. Inject internal metadata for config path, dataset path, dataset name, and load mode.
-6. Create `env_num` rows for that dataset item.
-
-Supported dataset formats are JSON arrays, JSONL, YAML lists, and parquet. Relative dataset paths resolve from the agent config directory.
 
 ## Query Examples
 
@@ -183,11 +168,10 @@ Rows are grouped by `group_id`. Set `--rl-group-size` or `RL_GROUP_SIZE` so each
 
 ## Maintenance
 
-SQLite strategy creates runtime indexes:
-
-- `idx_job_environments_job_deleted_id` on `(job_id, is_deleted, id)`.
-- `idx_session_steps_job_trainable_id` on `(job_id, is_trainable, id)`.
-
 An existing `job_id` requires either `--resume` or `--rebuild-table`. Resume deletes stale landing rows for unfinished environments; rebuild deletes the current job's environment and landing rows. The options are mutually exclusive.
 
 Cloud landing deletion is fail-closed: it requires an exact `--confirm-cloud-delete-job-id` and logs the resolved profile, DB URI, landing table, filter, and preflight row count. Production additionally requires `--confirm-production`. Serving publication and withdrawal remain entirely outside Safactory; this flow never queries or mutates a serving table.
+
+## Internals & Architecture
+
+For deep `core.data_manager` layering (`DataManager`, `StorageFactory`, `contracts.py`, `SessionStepUpsertBatcher`, `CloudStrategy` schema mapping, SQLite runtime indexes, and dataset expansion internals), see [Data Manager Internals Archive](../archive/data-manager-internals.md).
