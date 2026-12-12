@@ -118,7 +118,7 @@ pip install -U -r requirements.txt
 创建本地 Gateway 配置：
 
 ```bash
-cp gateway/config.example.yaml gateway/config.local.yaml
+cp configs/config.gateway.example.yaml gateway/config.local.yaml
 ```
 
 编辑 `gateway/config.local.yaml`，显式设置存储路径和模型 route：
@@ -153,23 +153,17 @@ python -m gateway --config gateway/config.local.yaml
 curl http://127.0.0.1:8000/readyz
 ```
 
-使用 Cloud 存储时，推荐不要在 Gateway YAML 中配置 `landing_table` 和
-`env_config_table`，只在 `.env` 中设置一个 profile：
+使用 Cloud 存储时，Cloud 模式使用 GPFS 承载 landing 与 env-config、使用 S3 承载 serving。推荐在 Gateway YAML 中省略 `landing_table` 和 `env_config_table`，在 `.env` 中配置 profile 及三角色 URI：
 
 ```bash
+# 可选值：test 或 production
 WT_SDK_PROFILE=test
+WT_SDK_LANDING_DB_URI=/path/to/gpfs/landing
+WT_SDK_SERVING_DB_URI=s3://YOUR_SERVING_DATABASE
+WT_SDK_ENV_CONFIG_DB_URI=/path/to/gpfs/env-config
 ```
 
-或：
-
-```bash
-WT_SDK_PROFILE=production
-```
-
-`test` 会选择 `v2_landing_test` 和 `env_config_test`；`production`/`prod`
-会选择 `wind_tunnel_landing` 和 `evaluation_env_config`，从而保证轨迹数据和
-环境配置数据位于同一个环境。`storage_config` 中的显式表名会覆盖 profile，
-仅应在有意指定特殊表时使用。SAfactory 不访问 serving 表。
+SDK profile 会自动选择对应的 landing、serving 与 env-config 表名，从而保证轨迹数据与环境配置位于同一环境；`storage_config` 中的显式表名仅应在特殊覆盖场景使用。完整配置说明请参阅 [S3 + LanceDB 存储](docs/guides/S3+LanceDB-storage_CN.md)。
 
 ### 2. 用 Geo3K 完成最小评测
 
