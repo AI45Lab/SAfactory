@@ -157,8 +157,6 @@ Buffer Server 默认会自动启动 Gateway，生成 `logs/gateway.rl.generated.
 
 ## 当前集成状态
 
-只有在你已经手动启动了外部 Gateway，并且它使用相同存储后端和 route key 时，才设置 `AIEVOBOX_GATEWAY_AUTOSTART=0`。
-
 - `buffer_server.py` 会将 `AIEVOBOX_AGENT_CONFIG` 映射为 `launcher.py --agent-config`。
 - 如果未设置 `AIEVOBOX_AGENT_CONFIG`，则将 `AIEVOBOX_AGENT_ROOT` 映射为 `--agent-root`。
 - 将 `AIEVOBOX_AGENT_START_CONFIG` 映射为 `--agent-start-config`；未设置时会尽量推导同目录的 `_start.yaml`。

@@ -91,18 +91,23 @@ rjob:
 - `mount_config` 左侧必须是集群可访问存储，不能是 launcher 机器上的本地路径。
 - RJob 镜像必须包含运行依赖。嵌入 runner 文件只提供 adapter 代码，不会安装 Python 包。
 
+## 超时与亲和性配置
+
+`rjob:` 下支持配置超时与调度亲和性（由 `clusters/rjob_cluster.py` 解析）：
+
+- **超时**：launcher 侧轮询超时使用 `starting_timeout_s`（限制停留在 `Starting` 阶段的时间）与 `running_timeout_s`（限制进入 `Running` 后的运行时长）；RJob Task 侧时长限制使用 `max_wait_duration` 与 `max_running_duration`。
+- **亲和性（`rjob.affinity`）**：支持 `positive_tags`、`random_positive_tags`（每次提交随机选取一个 tag 加入 `positive_tags`）、`negative_tags`、`task_affinities`、`task_anti_affinities`、`gpu_qos` 和 `local_storage_qos`（同时兼容对应的 camelCase 写法）。
+
 ## Geo3K RJob 评测
 
-Geo3K 的 RJob 配置应当与 Docker 配置保持同样结构，但需要替换为集群可拉取镜像、RJob 资源、嵌入本地文件和集群可访问挂载。常见布局是：
+仓库已内置 Geo3K 的 RJob 配置文件，结构与 Docker 配置一致，并补充了集群可拉取镜像、RJob 资源、嵌入本地文件和集群挂载：
 
 ```text
 env/geo3k/geo3k_config.rjob.yaml
 env/geo3k/geo3k_start.rjob.yaml
 ```
 
-如果当前 checkout 中还没有这两个文件，可以从 `env/geo3k/geo3k_config.yaml` 和 `env/geo3k/geo3k_start.yaml` 派生，再按上文补充 RJob 配置。仓库内已有的 `env/openrt/openrt_config.rjob.yaml` 和 `env/openrt/openrt_start.rjob.yaml` 展示了同样的 RJob 配置模式。
-
-Geo3K RJob 文件准备好后，可以运行一个小规模 Geo3K RJob 评测：
+按你的集群修改镜像、dataset 路径和 `mount_config` 后，即可运行小规模 Geo3K RJob 评测：
 
 ```bash
 python launcher.py \
@@ -124,7 +129,7 @@ python launcher.py \
 
 ## Geo3K RL 使用 RJob
 
-RL 入口脚本保持不变。准备好 Geo3K RJob YAML 后，只需要在 `rl/examples/geo3k_vl/env.sh` 中切换环境配置：
+RL 入口脚本保持不变。确认 `env/geo3k/geo3k_config.rjob.yaml` 和 `env/geo3k/geo3k_start.rjob.yaml` 中的镜像与挂载路径适配当前集群后，只需要在 `rl/examples/geo3k_vl/env.sh` 中切换环境配置：
 
 ```bash
 export AIEVOBOX_MODE=rjob

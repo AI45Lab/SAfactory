@@ -120,7 +120,7 @@ Docker must be available locally, and the current user must be able to run `dock
 Create a local Gateway config:
 
 ```bash
-cp gateway/config.example.yaml gateway/config.local.yaml
+cp configs/config.gateway.example.yaml gateway/config.local.yaml
 ```
 
 Edit `gateway/config.local.yaml` and explicitly set the storage path and model route:
@@ -155,26 +155,17 @@ Check readiness from another terminal:
 curl http://127.0.0.1:8000/readyz
 ```
 
-When using Cloud storage, the recommended configuration is to omit
-`landing_table` and `env_config_table` from the Gateway YAML and set only one
-profile in `.env`:
+When using Cloud storage, Cloud mode uses GPFS for landing and env-config and S3 for serving. Omit `landing_table` and `env_config_table` from the Gateway YAML and configure the profile plus the three role-specific URIs in `.env`:
 
 ```bash
+# Supported values: test or production
 WT_SDK_PROFILE=test
+WT_SDK_LANDING_DB_URI=/path/to/gpfs/landing
+WT_SDK_SERVING_DB_URI=s3://YOUR_SERVING_DATABASE
+WT_SDK_ENV_CONFIG_DB_URI=/path/to/gpfs/env-config
 ```
 
-or:
-
-```bash
-WT_SDK_PROFILE=production
-```
-
-The `test` profile selects `v2_landing_test` and `env_config_test`; the
-`production`/`prod` profile selects `wind_tunnel_landing` and
-`evaluation_env_config`. This keeps trajectory and environment-config writes
-in the same environment. Explicit table names in `storage_config` override the
-profile and should be used only for intentional special cases. SAfactory does
-not access the serving table.
+The SDK profile automatically selects matching landing, serving, and env-config tables so trajectory and environment-config writes stay in the same environment; explicit table names in `storage_config` override the profile and should be used only for intentional special cases. See [S3 + LanceDB Storage](docs/guides/S3+LanceDB-storage.md) for full setup details.
 
 ### 2. Minimal Evaluation With Geo3K
 

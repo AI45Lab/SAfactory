@@ -91,18 +91,23 @@ Important behavior:
 - The left side of `mount_config` must be cluster-accessible storage, not a local path from the launcher machine.
 - The RJob image must contain runtime dependencies. Embedded runner files provide adapter code, not Python packages.
 
+## Timeouts And Affinity
+
+Under `rjob:`, you can configure timeouts and scheduling affinity (handled by `clusters/rjob_cluster.py`):
+
+- **Timeouts**: launcher-side phase polling timeouts use `starting_timeout_s` (limits time stuck in `Starting`) and `running_timeout_s` (limits time spent in `Running`); RJob Task-level duration limits use `max_wait_duration` and `max_running_duration`.
+- **Affinity (`rjob.affinity`)**: supports `positive_tags`, `random_positive_tags` (randomly selects one tag per submission and appends it to `positive_tags`), `negative_tags`, `task_affinities`, `task_anti_affinities`, `gpu_qos`, and `local_storage_qos` (camelCase aliases are also accepted).
+
 ## Geo3K RJob Evaluation
 
-Geo3K RJob configs should mirror the Docker files, but with a cluster-pullable image, RJob resources, embedded local files, and cluster-accessible mounts. A common layout is:
+Geo3K RJob configs are checked into the repository and mirror the Docker files with a cluster-pullable image, RJob resources, embedded local files, and cluster-accessible mounts:
 
 ```text
 env/geo3k/geo3k_config.rjob.yaml
 env/geo3k/geo3k_start.rjob.yaml
 ```
 
-If those files are not present in your checkout, create them from `env/geo3k/geo3k_config.yaml` and `env/geo3k/geo3k_start.yaml`, then apply the RJob changes described above. The checked-in `env/openrt/openrt_config.rjob.yaml` and `env/openrt/openrt_start.rjob.yaml` show the same pattern on an environment that already has RJob configs.
-
-Run a small Geo3K RJob evaluation after the Geo3K RJob files are ready:
+After adjusting the image, dataset path, and `mount_config` for your cluster, run a small Geo3K RJob evaluation:
 
 ```bash
 python launcher.py \
@@ -124,7 +129,7 @@ For SQLite, the Gateway and launcher must point at the same DB URI. For remote c
 
 ## Geo3K RL With RJob
 
-The RL entry scripts remain the same. After creating the Geo3K RJob YAML files, switch the environment config in `rl/examples/geo3k_vl/env.sh`:
+The RL entry scripts remain the same. Once `env/geo3k/geo3k_config.rjob.yaml` and `env/geo3k/geo3k_start.rjob.yaml` match your cluster image and mounts, switch the environment config in `rl/examples/geo3k_vl/env.sh`:
 
 ```bash
 export AIEVOBOX_MODE=rjob
