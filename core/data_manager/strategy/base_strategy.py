@@ -78,6 +78,12 @@ class StorageStrategy(ABC):
     async def assert_landing_empty(self, job_id: str, sub_job_ids: List[str]) -> None:
         raise NotImplementedError("landing shard registration requires Cloud storage")
 
+    async def list_environment_rows_by_ids(self, job_id: str, env_ids: List[str]) -> List[Dict[str, Any]]:
+        raise NotImplementedError("split session recovery requires Cloud storage")
+
+    async def update_environment_owners(self, job_id: str, rows: List[Dict[str, Any]], owner: str) -> None:
+        raise NotImplementedError("split session recovery requires Cloud storage")
+
     @abstractmethod
     async def list_environment_rows(self, query: EnvironmentQuery) -> List[Dict[str, Any]]:
         """List environment rows using backend-neutral filters."""

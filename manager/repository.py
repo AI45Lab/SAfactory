@@ -4,6 +4,7 @@ import asyncio
 import logging
 import time
 from collections import deque
+from collections.abc import AsyncIterator
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from core.data_manager.manager import DataManager
@@ -28,10 +29,13 @@ class AgentDataRepository:
         *,
         job_id: str = "",
         db_processing_done_checker: Optional[Callable[[], bool]] = None,
+        resume_batches: AsyncIterator[list[dict[str, Any]]] | None = None,
     ) -> None:
         self._data_manager = data_manager
         self._job_id = str(job_id or "").strip() or None
         self._db_processing_done_checker = db_processing_done_checker
+        self._resume_batches = resume_batches
+        self._resume_fetch: asyncio.Future[list[dict[str, Any]]] | None = None
 
         self._last_seen_id: int = 0
         self._fallback_offset: int = 0
@@ -58,6 +62,17 @@ class AgentDataRepository:
             self._pending_fetch.cancel()
         self._pending_fetch = None
         self._pending_fetch_args = None
+
+    @property
+    def resuming_batches(self) -> bool:
+        return self._resume_batches is not None
+
+    async def finish_resume_batch(self) -> None:
+        # A cancelled refill must not leave a Cloud merge running after the
+        # launcher releases its shard-plan lock or closes the SDK client.
+        if self._resume_fetch is not None:
+            await asyncio.gather(self._resume_fetch, return_exceptions=True)
+            self._resume_fetch = None
 
     async def get_env_image_map(self) -> Dict[str, str]:
         trace = PerfTrace(
@@ -140,6 +155,10 @@ class AgentDataRepository:
         if requested <= 0:
             return []
 
+        if self._resume_batches is not None:
+            async with self._fetch_lock:
+                return await self._reserve_resume_batch_locked(requested, fetch_timeout_s)
+
         batch_size = max(1, int(fetch_batch_size))
         poll_interval = max(0.1, float(poll_interval_s or 1.0))
 
@@ -217,6 +236,40 @@ class AgentDataRepository:
                 sleep_s = min(sleep_s, remaining)
             await asyncio.sleep(sleep_s)
 
+    async def _reserve_resume_batch_locked(
+        self, requested: int, timeout_s: Optional[float],
+    ) -> List[Dict[str, Any]]:
+        assert self._resume_batches is not None
+        while not self._stop_db_reads:
+            if not self._row_buffer:
+                # A timeout may abandon the waiter. Keep the same batch until
+                # consumed, including any exception raised during verification.
+                if self._resume_fetch is None:
+                    self._resume_fetch = asyncio.ensure_future(anext(self._resume_batches, []))
+                if timeout_s and timeout_s > 0:
+                    done, _ = await asyncio.wait([self._resume_fetch], timeout=timeout_s)
+                    if not done:
+                        log.warning("Resume batch still running after %.1fs job_id=%s", timeout_s, self._job_id)
+                        return []
+                rows = await asyncio.shield(self._resume_fetch)
+                self._resume_fetch = None
+                if not rows:
+                    self._stop_db_reads = True
+                    break
+                self._row_buffer.extend(rows)
+
+            # A small pool can leave most of a batch buffered when a successful
+            # worker marks the rest of its group finished.
+            ready = []
+            while self._row_buffer and len(ready) < requested:
+                row = self._row_buffer.popleft()
+                if row.get("group_id") and self._data_manager.was_group_closed(row["group_id"]):
+                    continue
+                ready.append(row)
+            if ready:
+                return ready
+        return []
+
     async def reserve_one(
         self,
         *,
@@ -240,6 +293,9 @@ class AgentDataRepository:
 
     async def is_exhausted(self) -> bool:
         async with self._fetch_lock:
+            if self._resume_fetch is not None and self._resume_fetch.done():
+                # Refill errors are otherwise logged and treated as an empty lease.
+                self._resume_fetch.result()
             self._update_stop_state_locked()
             return bool(self._stop_db_reads)
 

@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tempfile
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
 from core.runtime_metadata import SAFACTORY_INTERNAL_ENV_KEY
+
+log = logging.getLogger(__name__)
+RESUME_BATCH_SIZE = 100
 
 
 def shard_sizes(total: int, target: int) -> list[int]:
@@ -198,23 +202,58 @@ class JobShardPlan:
             os.fsync(self._dir_fd)
         self.active = True
 
+    async def resume_batches(
+        self, manager: Any, session_ids: list[str], owner: str,
+    ) -> AsyncIterator[list[dict[str, Any]]]:
+        """Yield only verified rows from the preflight list, in physical ID order."""
+        for start in range(0, len(session_ids), RESUME_BATCH_SIZE):
+            batch = session_ids[start:start + RESUME_BATCH_SIZE]
+            ready, rebound = await self._rebind_batch(manager, batch, owner)
+            log.info("Resume Gateway binding: job_id=%s processed=%d/%d rebound=%d ready=%d",
+                     self.job_id, start + len(batch), len(session_ids), rebound, len(ready))
+            if ready:
+                yield ready
+
     async def rebind_owner(self, manager: Any, session_ids: list[str], owner: str) -> None:
-        """Change only Gateway ownership of unfinished, already isolated sessions."""
-        for sid in session_ids:
-            shard, previous_owner = self.bindings[sid]
-            if previous_owner == owner:
+        """Complete recovery eagerly for callers that do not consume scheduler batches."""
+        async for _ in self.resume_batches(manager, session_ids, owner):
+            pass
+
+    async def _rebind_batch(
+        self, manager: Any, session_ids: list[str], owner: str,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Rebind one batch after cleanup. A successful group may close rows during recovery."""
+        if manager.job_id != self.job_id or not owner:
+            raise ValueError("invalid job or Gateway owner for split session recovery")
+        rows = await manager.list_environment_rows_by_ids(session_ids)
+        changed = []
+        for row in rows:
+            sid = row["env_id"]
+            if row["finished"]:
                 continue
-            query = {"job_id": self.job_id, "env_id": sid, "finished": False}
-            rows = await manager.list_environment_rows(**query)
-            if len(rows) != 1:
-                raise RuntimeError(f"could not find unique unfinished environment {sid}")
-            params = rows[0]["env_params"]
-            binding = params[SAFACTORY_INTERNAL_ENV_KEY]
+            shard, previous_owner = self.bindings[sid]
+            binding = row["env_params"][SAFACTORY_INTERNAL_ENV_KEY]
             if binding.get("sub_job_id") != shard or binding.get("gateway_owner_id") != previous_owner:
                 raise RuntimeError(f"environment binding changed during recovery: {sid}")
-            updated = {**params, SAFACTORY_INTERNAL_ENV_KEY: {**binding, "gateway_owner_id": owner}}
-            count = await manager.update_environment_rows(**query, updates={"env_params": updated})
-            verified = await manager.list_environment_rows(**query)
-            if count != 1 or len(verified) != 1 or verified[0]["env_params"] != updated:
-                raise RuntimeError(f"could not verify new Gateway owner for session {sid}")
-            self.bindings[sid] = shard, owner
+            if previous_owner != owner:
+                changed.append(row)
+
+        rebound = 0
+        if changed:
+            await manager.update_environment_owners(changed, owner)
+            verified = await manager.list_environment_rows_by_ids(session_ids)
+            for original, row in zip(rows, verified, strict=True):
+                sid = row["env_id"]
+                expected = _with_binding(original, self.bindings[sid][0], owner)
+                if (sid != original["env_id"] or row["id"] != original["id"]
+                        or (not row["finished"] and row["env_params"] != expected["env_params"])):
+                    raise RuntimeError(f"could not verify new Gateway owner for session {sid}")
+            # Publish bindings only after the entire batch passes verification.
+            for row in verified:
+                sid = row["env_id"]
+                if not row["finished"] and self.bindings[sid][1] != owner:
+                    self.bindings[sid] = self.bindings[sid][0], owner
+                    rebound += 1
+            rows = verified
+
+        return [row for row in rows if not row["finished"]], rebound

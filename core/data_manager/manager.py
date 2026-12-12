@@ -29,6 +29,7 @@ class DataManager:
     ):
         self.job_id = job_id
         self.storage_type = storage_type
+        self._closed_groups: set[str] = set()
         self._strategy: StorageStrategy
 
         try:
@@ -124,6 +125,12 @@ class DataManager:
     async def assert_landing_empty(self, job_id: str, sub_job_ids: List[str]) -> None:
         await self._strategy.assert_landing_empty(job_id, sub_job_ids)
 
+    async def list_environment_rows_by_ids(self, env_ids: List[str]) -> List[Dict[str, Any]]:
+        return await self._strategy.list_environment_rows_by_ids(self.job_id, env_ids)
+
+    async def update_environment_owners(self, rows: List[Dict[str, Any]], owner: str) -> None:
+        await self._strategy.update_environment_owners(self.job_id, rows, owner)
+
     async def mark_environment_finished(self, env_id: str, *, is_successed: Optional[bool] = None) -> int:
         """Mark one environment completed, including an evaluated result when supplied."""
         updates = {"finished": True}
@@ -144,10 +151,16 @@ class DataManager:
         """Close the Cloud group's remaining environment rows without assigning scores."""
         if self.storage_type != "cloud" or not self.job_id.strip() or not group_id.strip():
             raise ValueError("mark_group_finished requires Cloud storage and nonempty job_id and group_id")
-        return await self._strategy.update_environment_rows(
+        count = await self._strategy.update_environment_rows(
             EnvironmentQuery(job_id=self.job_id, group_id=group_id, finished=False),
             {"finished": True},
         )
+        self._closed_groups.add(group_id)
+        return count
+
+    def was_group_closed(self, group_id: str) -> bool:
+        """Detect local group completions since a scheduler batch was read."""
+        return group_id in self._closed_groups
 
     async def list_environment_rows(
         self,

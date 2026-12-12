@@ -177,7 +177,9 @@ class RuntimeAgentPool:
                 return
             if self._allocation_error is not None:
                 raise self._allocation_error
-            if self._on_ready is not None:
+            # A resume reservation only returns one verified batch. Continue
+            # prewarming a larger pool while workers use the published leases.
+            if self._on_ready is not None and (deficit <= len(tasks) or not self._repo.resuming_batches):
                 return
 
     async def close_and_refill(

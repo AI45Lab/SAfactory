@@ -6,6 +6,7 @@ import logging
 import os
 import re
 from collections import defaultdict
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote, urlsplit
@@ -13,7 +14,7 @@ from urllib.parse import quote, urlsplit
 import requests
 
 from core.data_manager.manager import DataManager
-from core.data_manager.shard_plan import JobShardPlan
+from core.data_manager.shard_plan import RESUME_BATCH_SIZE, JobShardPlan
 from core.data_manager.yaml_aggregator import (
     all_env_yaml_load,
     delete_resume_session_steps,
@@ -64,6 +65,7 @@ class SimulationFlow:
         self.evaluation_service: Optional[EvaluationService] = None
         self.reward_committer: Optional[RewardCommitter] = None
         self._resume_session_ids: List[str] = []
+        self._resume_batches: AsyncIterator[list[dict[str, Any]]] | None = None
         self._shard_plan: JobShardPlan | None = None
         self._expected_gateway_rows: dict[str, Any] | None = None
         self._empty_run_status: str | None = None
@@ -268,10 +270,12 @@ class SimulationFlow:
             finally:
                 await client.aclose()
             for shard, members in by_shard.items():
-                for start in range(0, len(members), 100):
+                for start in range(0, len(members), RESUME_BATCH_SIZE):
                     await manager.delete_session_step_rows(job_id=self.cfg.job_id, sub_job_id=shard,
-                                                           session_ids=members[start:start + 100])
-        await plan.rebind_owner(manager, sessions, owner)
+                                                           session_ids=members[start:start + RESUME_BATCH_SIZE])
+        # Keep the drain/cleanup barrier. Rebind only as the scheduler requests rows.
+        if any(plan.bindings[sid][1] != owner for sid in sessions):
+            self._resume_batches = plan.resume_batches(manager, sessions, owner)
 
     async def check_gateway_ready(self) -> None:
         ready_url = self._gateway_origin() + "/readyz"
@@ -428,6 +432,7 @@ class SimulationFlow:
             self.data_manager,
             job_id=self.cfg.job_id,
             db_processing_done_checker=lambda: is_job_db_processing_done(self.cfg.job_id),
+            resume_batches=self._resume_batches,
         )
         self.lease_pool = SimulationLeasePool(
             self.agent_pool_manager,

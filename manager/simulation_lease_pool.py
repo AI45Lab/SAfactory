@@ -132,9 +132,10 @@ class SimulationLeasePool:
 
     async def start(self) -> None:
         log.debug("starting AgentPoolManager for simulation lease pool")
-        if str(getattr(self.mgr, "cfg", {}).get("mode", "")).lower() == "sandbox":
+        if (str(getattr(self.mgr, "cfg", {}).get("mode", "")).lower() == "sandbox"
+                or getattr(self.mgr, "stream_resume", False) is True):
             if self._startup_task is None:
-                self._startup_task = asyncio.create_task(self._start_manager(), name="sandbox-pool-prewarm")
+                self._startup_task = asyncio.create_task(self._start_manager(), name="agent-pool-prewarm")
             try:
                 await self._startup_ready.wait()
             except asyncio.CancelledError:
@@ -156,7 +157,7 @@ class SimulationLeasePool:
             await self._enqueue_manager_leases()
         except Exception as exc:
             self._startup_error = exc
-            log.error("sandbox pool prewarm failed", exc_info=True)
+            log.error("agent pool prewarm failed", exc_info=True)
         finally:
             await self._runtime.mark_initial_load_done(self._startup_error)
             self._startup_ready.set()

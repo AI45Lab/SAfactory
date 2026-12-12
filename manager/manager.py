@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import AsyncIterator
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from .actor_pool import RuntimeAgentPool
@@ -34,13 +35,16 @@ class AgentPoolManager:
         *,
         job_id: str = "",
         db_processing_done_checker: Optional[Callable[[], bool]] = None,
+        resume_batches: AsyncIterator[list[dict[str, Any]]] | None = None,
     ) -> None:
         self.cfg = cfg or {}
         self._job_id = str(job_id or "").strip()
+        self.stream_resume = resume_batches is not None
         self._repo = AgentDataRepository(
             data_manager,
             job_id=self._job_id,
             db_processing_done_checker=db_processing_done_checker,
+            resume_batches=resume_batches,
         )
         self._pool_size = int(self.cfg.get("pool_size", 0) or 0)
         self._mode = str(self.cfg.get("mode", "docker") or "docker").strip().lower()
@@ -107,6 +111,7 @@ class AgentPoolManager:
                 return
             self._initialized = False
             self._closed = True
+            await self._repo.finish_resume_batch()
             await self._pool.reset()
 
         try:

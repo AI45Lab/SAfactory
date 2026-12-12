@@ -17,7 +17,7 @@ from core.data_manager.cloud_delete_guard import CloudDeleteGuard
 from core.data_manager.contracts import EnvironmentQuery, SessionStepQuery
 from core.data_manager.strategy.base_strategy import StorageStrategy
 from core.perf_trace import PerfTrace
-from core.runtime_metadata import session_sub_job_id
+from core.runtime_metadata import SAFACTORY_INTERNAL_ENV_KEY, session_sub_job_id
 
 log = logging.getLogger("cloud_strategy")
 
@@ -731,6 +731,58 @@ class CloudStrategy(StorageStrategy):
                 self._registered_shards.pop(job, None)
         self._env_configs.update({row["env_id"]: row for row in configs})
         return env_ids
+
+    async def list_environment_rows_by_ids(self, job_id: str, env_ids: List[str]) -> List[Dict[str, Any]]:
+        """Read one resume batch, including rows closed by a concurrent group completion."""
+        if not env_ids:
+            return []
+        if not job_id or not all(env_ids) or len(set(env_ids)) != len(env_ids):
+            raise ValueError("expected a job and unique environment IDs")
+        await self.init()
+        quoted = ", ".join(f"'{_escape_sql_literal(sid)}'" for sid in env_ids)
+        # One extra slot makes a duplicate row visible even on a full batch.
+        page = await asyncio.to_thread(
+            self.env_manager.get_env_configs,
+            filter_query=f"job_id = '{_escape_sql_literal(job_id)}' AND env_id IN ({quoted})",
+            limit=len(env_ids) + 1, offset=0, checkout_latest=True,
+        )
+        rows = {row["env_id"]: self._normalize_env_config(row) for row in page}
+        if (len(page) != len(env_ids) or rows.keys() != set(env_ids)
+                or any(r.get("job_id") != job_id or r.get("id") is None for r in page)):
+            raise RuntimeError("missing, duplicate or invalid environment during split session recovery")
+        self._env_configs.update(rows)
+        return [rows[sid] for sid in env_ids]
+
+    async def update_environment_owners(self, job_id: str, rows: List[Dict[str, Any]], owner: str) -> None:
+        """Patch just env_params on existing unfinished rows in one native merge."""
+        if not rows:
+            return
+        if not job_id or not owner or len({row["env_id"] for row in rows}) != len(rows):
+            raise ValueError("expected a job, Gateway owner and unique environment IDs")
+        await self.init()
+        import pandas as pd
+
+        patches = []
+        for row in rows:
+            params = row["env_params"]
+            if (row["job_id"] != job_id or row["finished"] or not row["env_id"]
+                    or not session_sub_job_id(params)):
+                raise ValueError(f"invalid split environment for recovery: {row['env_id']}")
+            binding = {**params[SAFACTORY_INTERNAL_ENV_KEY], "gateway_owner_id": owner}
+            patches.append({
+                "id": row["id"], "job_id": job_id, "env_id": row["env_id"], "finished": False,
+                "env_params": json.dumps({**params, SAFACTORY_INTERNAL_ENV_KEY: binding}),
+            })
+
+        # SDK update_configs_batch groups only identical payloads. dldb's default
+        # upsert deletes then appends, so explicitly request a matched-only merge.
+        await asyncio.to_thread(
+            self.env_manager.session.upsert, self.env_manager.table_name,
+            ["id", "job_id", "env_id", "finished"], pd.DataFrame(patches),
+            insert_missing=False, use_native_merge_insert=True,
+        )
+        for row in rows:
+            self._env_configs.pop(row["env_id"], None)
 
     async def update_environment_rows(
         self,
