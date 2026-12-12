@@ -221,8 +221,19 @@ class RewardCommitter:
     ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
         scope = dict(session_id=receipt.session_id, job_id=receipt.job_id, sub_job_id=receipt.sub_job_id)
         if receipt.target_state == "found":
-            return [], {**scope, "record_id": receipt.record_id, "step_id": receipt.step_id,
-                        "llm_model": receipt.model}
+            # Gateway writes through a separate client. Refresh this shard before
+            # the partial upsert, which silently skips keys absent from its snapshot.
+            rows = await self.data_manager.list_session_steps(
+                **scope, record_id=receipt.record_id, columns=["record_id"], checkout_latest=True,
+            )
+            if len(rows) != 1 or rows[0].get("record_id") != receipt.record_id:
+                raise RuntimeError(
+                    "Cannot commit evaluation reward: latest snapshot has no unique matching "
+                    f"Gateway target for session {receipt.session_id}, record_id={receipt.record_id}"
+                )
+            return rows, {
+                **scope, "record_id": receipt.record_id, "step_id": receipt.step_id, "llm_model": receipt.model,
+            }
         # A retry must patch the original summary, even if its acknowledgement was lost.
         existing = await self.data_manager.list_session_steps(
             **scope, record_id=summary_id, checkout_latest=True,
