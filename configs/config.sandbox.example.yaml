@@ -1,5 +1,5 @@
 sandbox:
-  # Control-plane settings shared with sandbox/create_sandbox.py and run_harbor_runner_task.py.
+  # DeepEnv OpenSandbox control-plane settings.
   # domain excludes the scheme and /v1; a full URL is also accepted.
   domain: "deepenv.sandbox.pjlab.org.cn"
   protocol: "http"
@@ -50,4 +50,4 @@ sandbox:
       readOnly: false
 
   # Configure workload resources and extensions in the agent's sandbox section.
-  # Harbor requires extensions.runtimeClassName: sysbox-runc (see sandbox/README.harbor.md).
+  # Harbor (Docker-in-Sandbox) requires extensions.runtimeClassName: sysbox-runc.
