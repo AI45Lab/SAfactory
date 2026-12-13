@@ -13,7 +13,7 @@ from core.data_manager.load_yaml import materialize_dataset_env_params
 from core.data_manager.contracts import SessionContext
 from core.data_manager.manager import DataManager
 from core.perf_trace import PerfTrace
-from core.runtime_metadata import strip_internal_env_params
+from core.runtime_metadata import SAFACTORY_INTERNAL_ENV_KEY, strip_internal_env_params
 from evaluator.eval_types import (
     TRUNCATED_NO_REWARD_SCORE,
     EvalRequest,
@@ -385,6 +385,7 @@ class SimulationWorkerGroup:
                                 await self.reward_committer.commit(
                                     session_id=result.session_id,
                                     eval_result=eval_result,
+                                    **self._reward_route(lease),
                                 )
                             result.total_reward = eval_result.normalized_score_10
                             with trace.span("mark_environment_finished"):
@@ -680,6 +681,12 @@ class SimulationWorkerGroup:
                     return
                 await asyncio.sleep(0.25 * attempt)
 
+    def _reward_route(self, lease: SimulationAgentLease) -> dict[str, str]:
+        if self.cfg.storage_type != "cloud":
+            return {}
+        internal = lease.env_params.get(SAFACTORY_INTERNAL_ENV_KEY, {})
+        return {"sub_job_id": internal.get("sub_job_id") or self.cfg.job_id}
+
     async def _commit_truncated_without_reward(
         self,
         result: SimulationStartResult,
@@ -705,6 +712,7 @@ class SimulationWorkerGroup:
                     reason=reason,
                     artifacts=artifacts,
                 ),
+                **self._reward_route(lease),
             )
         result.total_reward = TRUNCATED_NO_REWARD_SCORE
         with trace.span("mark_environment_finished"):

@@ -44,6 +44,7 @@ def build_gateway_step_row(
         "llm_model": record.requested_model,
         "group_id": binding.group_id or "",
         "job_id": job_id,
+        "sub_job_id": binding.sub_job_id or job_id,
         "messages": messages,
         "request": record.request,
         "response": response,

@@ -49,6 +49,7 @@ class RewardCommitter:
         *,
         session_id: str,
         eval_result: EvalResult,
+        sub_job_id: str | None = None,
     ) -> None:
         if eval_result.status not in {
             EvalStatus.SUCCEEDED,
@@ -85,6 +86,7 @@ class RewardCommitter:
                 await self._commit_data_manager(
                     session_id=session_id,
                     eval_result=eval_result,
+                    sub_job_id=sub_job_id,
                 )
             log.info(
                 "EVAL REWARD commit complete: session=%s score=%.4f",
@@ -104,12 +106,15 @@ class RewardCommitter:
         *,
         session_id: str,
         eval_result: EvalResult,
+        sub_job_id: str | None,
     ) -> None:
         truncated = eval_result.status in {
             EvalStatus.TRUNCATED,
             EvalStatus.TRUNCATED.value,
         }
-        rows, target = await self._read_reward_target(session_id)
+        is_cloud = self.storage_type == "cloud"
+        route = {"sub_job_id": sub_job_id or self.data_manager.job_id} if is_cloud else {}
+        rows, target = await self._read_reward_target(session_id, route)
         log.info(
             "EVAL REWARD rows: session=%s total_rows=%d target_found=%s",
             session_id,
@@ -117,7 +122,6 @@ class RewardCommitter:
             target is not None,
         )
         evaluation = self._build_eval_payload(session_id=session_id, eval_result=eval_result)
-        is_cloud = self.storage_type == "cloud"
         reward_updates: dict[str, Any] = {
             "step_reward": eval_result.normalized_score_10,
             "reward": eval_result.normalized_score_10,
@@ -152,6 +156,7 @@ class RewardCommitter:
                     "response": "",
                     "meta_json": summary_metadata,
                     "is_trainable": False,
+                    **route,
                     **reward_updates,
                 }])
                 recorded = len(record_ids)
@@ -161,7 +166,7 @@ class RewardCommitter:
                         summary.get("meta_json"), summary_metadata,
                     )
                 recorded = await _patch_persisted_row(
-                    self.data_manager, summary, reward_updates,
+                    self.data_manager, summary, reward_updates, route,
                 )
             if recorded <= 0:
                 raise RuntimeError(
@@ -177,7 +182,7 @@ class RewardCommitter:
 
         if not is_cloud:
             reward_updates["meta_json"] = _merge_meta_json(target.get("meta_json"), {"eval": evaluation})
-        updated = await _patch_persisted_row(self.data_manager, target, reward_updates)
+        updated = await _patch_persisted_row(self.data_manager, target, reward_updates, route)
         if updated <= 0:
             raise RuntimeError(
                 f"Cannot commit evaluation reward: session row was not updated for {session_id}"
@@ -186,6 +191,7 @@ class RewardCommitter:
     async def _read_reward_target(
         self,
         session_id: str,
+        route: dict[str, str],
     ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
         use_gateway_target = self.gateway_client is not None and bool(self.llm_model)
         columns = [
@@ -200,7 +206,7 @@ class RewardCommitter:
             "meta_json",
         ]
         if self.storage_type == "cloud":
-            columns.append("dataset_type")
+            columns.extend(["dataset_type", "sub_job_id"])
         target_step_id: int | None = None
         if use_gateway_target:
             try:
@@ -226,6 +232,7 @@ class RewardCommitter:
                     llm_model=self.llm_model,
                     columns=columns,
                     checkout_latest=True,
+                    **route,
                 )
                 target = select_reward_target(
                     rows,
@@ -246,6 +253,7 @@ class RewardCommitter:
                         llm_model=self.llm_model,
                         columns=[*columns, "messages", "response"],
                         checkout_latest=True,
+                        **route,
                     )
                     target = select_reward_target(rows, require_http_200=True)
                     if target is not None:
@@ -270,6 +278,7 @@ class RewardCommitter:
             job_id=self.data_manager.job_id,
             columns=columns,
             checkout_latest=True,
+            **route,
         )
         target = select_reward_target(
             rows,
@@ -287,6 +296,7 @@ class RewardCommitter:
                 job_id=self.data_manager.job_id,
                 columns=[*columns, "messages", "response"],
                 checkout_latest=True,
+                **route,
             )
             target = select_reward_target(
                 rows,
@@ -359,6 +369,7 @@ async def _patch_persisted_row(
     data_manager: Any,
     row: dict[str, Any],
     updates: dict[str, Any],
+    route: dict[str, str],
 ) -> int:
     record_id = str(row.get("record_id") or row.get("id") or "")
     job_id = str(row.get("job_id") or data_manager.job_id or "")
@@ -366,6 +377,7 @@ async def _patch_persisted_row(
         "job_id": job_id,
         "record_id": record_id,
         "dataset_type": str(row.get("dataset_type") or "RL"),
+        **route,
         **updates,
     }
     await data_manager.patch_session_step_rows([patch])
@@ -375,6 +387,7 @@ async def _patch_persisted_row(
         record_id=record_id,
         columns=["record_id", *updates.keys()],
         checkout_latest=True,
+        **route,
     )
     if len(persisted) != 1:
         return 0

@@ -1,4 +1,4 @@
 -r requirements.txt
 
 # The optional cloud storage stack supports Python 3.10 through 3.12.
-wt-data-platform-sdk @ git+https://github.com/AI45Lab/wt-data-platform-sdk.git@v0.8.2
+wt-data-platform-sdk @ git+https://github.com/AI45Lab/wt-data-platform-sdk.git@v0.8.3

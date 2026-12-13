@@ -88,6 +88,7 @@ class SimulationFlow:
                 await self.start_agent_scheduler()
             with trace.span("run_workers"):
                 summary = await self.run_workers()
+            await wait_for_pending_inserts(self.cfg.job_id)
             trace.update_context(
                 summary_status=summary.status,
                 total_episodes=summary.total_episodes,
@@ -146,6 +147,7 @@ class SimulationFlow:
             rebuild_table=self.cfg.rebuild_table,
             resume=self.cfg.resume,
             repeat_dataset_sequence=getattr(self.cfg, "repeat_dataset_sequence", False),
+            sub_job_size=getattr(self.cfg, "sub_job_size", None),
         )
         self.manager_cfg = build_manager_runtime_config(self.cfg)
         cleanup_environments = resume_environments
@@ -413,7 +415,7 @@ class SimulationFlow:
 
         try:
             with trace.span("wait_for_pending_inserts"):
-                await wait_for_pending_inserts()
+                await wait_for_pending_inserts(self.cfg.job_id)
         except Exception:
             log.exception("wait_for_pending_inserts failed (ignored)")
 
@@ -424,6 +426,10 @@ class SimulationFlow:
             except Exception:
                 log.exception("data manager close failed (ignored)")
 
+        self.worker_group = None
+        self.lease_pool = None
+        self.agent_pool_manager = None
+        self._resume_session_ids.clear()
         trace.emit_summary(status="complete")
 
     def _gateway_origin(self) -> str:

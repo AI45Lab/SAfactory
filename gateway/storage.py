@@ -9,6 +9,7 @@ from typing import Any
 
 from core.data_manager.manager import DataManager
 from core.perf_trace import PerfTrace
+from core.runtime_metadata import SAFACTORY_INTERNAL_ENV_KEY
 
 from gateway.anthropic_messages import (
     AnthropicMessageConversionError,
@@ -65,7 +66,7 @@ class GatewayStorage:
             return len(pending)
 
     async def bind_session_environment(self, binding: GatewaySessionBinding) -> None:
-        """Resolve optional metadata; the job in the request URL owns the trajectory."""
+        """Bind the session's landing destination without changing the URL job."""
         job_id = binding.job_id
         if not job_id:
             raise ValueError("Gateway session requires a job_id")
@@ -78,6 +79,7 @@ class GatewayStorage:
                         self._needs_env_config[job_id] = await self._has_environment_rows(job_id)
             async with binding.environment_lock:
                 if not self._needs_env_config[job_id]:
+                    binding.sub_job_id = job_id
                     binding.dataset = None
                     binding.environment_checked = False
                     return
@@ -86,18 +88,29 @@ class GatewayStorage:
                 rows = await self.data_manager.list_environment_rows(
                     job_id=job_id, env_id=binding.session_id, is_deleted=False, limit=1,
                 )
-                if rows:
-                    row = rows[0]
-                    params = row.get("env_params")
-                    if isinstance(params, str):
-                        params = _json_loads(params)
-                    binding.env_name = row.get("env_name")
-                    binding.group_id = row.get("group_id")
-                    binding.dataset = params.get("dataset") if isinstance(params, dict) else None
-                    binding.environment_checked = True
+                if not rows:
+                    if self.cfg.storage_type == "cloud":
+                        raise ValueError(f"Missing environment for job={job_id} session={binding.session_id}")
+                    return
+                row = rows[0]
+                params = _json_loads(row.get("env_params"))
+                if not isinstance(params, dict):
+                    params = {}
+                sub_job_id = job_id
+                if self.cfg.storage_type == "cloud":
+                    internal = params.get(SAFACTORY_INTERNAL_ENV_KEY) or {}
+                    sub_job_id = internal.get("sub_job_id", job_id)
+                    if sub_job_id not in (row.get("sub_job_ids") or [job_id]):
+                        raise ValueError(f"Invalid sub_job_id for job={job_id} session={binding.session_id}")
+                binding.sub_job_id = sub_job_id
+                binding.env_name = row.get("env_name")
+                binding.group_id = row.get("group_id")
+                binding.dataset = params.get("dataset")
+                binding.environment_checked = True
         except Exception:
-            # A failed probe leaves the job unknown; a failed lookup is retried on
-            # the next request. Neither prevents recording this inference.
+            # A failed cloud lookup cannot safely fall back to the parent job.
+            if self.cfg.storage_type == "cloud":
+                raise
             log.exception("Gateway environment lookup failed: job_id=%s session_id=%s", job_id, binding.session_id)
 
     async def record_inference_step(
