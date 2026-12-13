@@ -81,6 +81,10 @@ class StorageStrategy(ABC):
         """List only id/env_id/env_name for lightweight workflow coordination."""
         pass
 
+    async def get_sub_job_ids(self, job_id: str) -> Optional[List[str]]:
+        """Backends without landing partitions have no registered shards."""
+        return None
+
     @abstractmethod
     async def insert_environment_rows(self, rows: List[Dict[str, Any]]) -> List[str]:
         """Insert environment rows and return their env_ids."""

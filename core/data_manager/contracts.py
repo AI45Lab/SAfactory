@@ -54,3 +54,4 @@ class SessionStepQuery:
     is_trainable: Optional[bool] = None
     checkout_latest: bool = False
     columns: tuple[str, ...] = ()
+    sub_job_id: Optional[str] = None

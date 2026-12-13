@@ -611,9 +611,6 @@ class CloudStrategy(StorageStrategy):
                         "cloud environment pagination requires EnvConfigManager "
                         "to return the physical id column"
                     )
-                env_id = str(row.get("env_id") or "")
-                if env_id:
-                    self._env_configs[env_id] = row
                 normalized.append(row)
                 if query.limit is not None and len(normalized) >= query.limit:
                     return normalized
@@ -677,6 +674,10 @@ class CloudStrategy(StorageStrategy):
             clauses.append(f"finished = {str(query.finished).lower()}")
         return " AND ".join(clauses)
 
+    async def get_sub_job_ids(self, job_id: str) -> Optional[List[str]]:
+        await self.init()
+        return await asyncio.to_thread(self.env_manager.get_sub_job_ids, job_id)
+
     async def insert_environment_rows(self, rows: List[Dict[str, Any]]) -> List[str]:
         await self.init()
         if not rows:
@@ -696,9 +697,10 @@ class CloudStrategy(StorageStrategy):
                 "finished": bool(row.get("finished", False)),
                 "created_at": int(row.get("created_at") or time.time()),
             }
+            if row.get("sub_job_ids"):
+                config["sub_job_ids"] = row["sub_job_ids"]
             configs.append(config)
         await asyncio.to_thread(self.env_manager.save_config, configs)
-        self._env_configs.update({row["env_id"]: row for row in configs})
         return env_ids
 
     async def update_environment_rows(
@@ -829,7 +831,9 @@ class CloudStrategy(StorageStrategy):
             env_id = str(row.get("env_id") or "")
             if env_id and not await asyncio.to_thread(self.env_manager.delete_config, env_id):
                 raise RuntimeError(f"failed to delete cloud env config env_id={env_id}")
-            self._env_configs.pop(env_id, None)
+        # Deletion resolves the old shard list for the SDK client's lifetime.
+        # A rebuild must start with a fresh client, even for the same job ID.
+        await self.close()
 
     def _landing_record_from_row(self, row: Dict[str, Any]) -> tuple[Any, str]:
         job_id = str(row.get("job_id") or self.job_id or "")
@@ -858,6 +862,7 @@ class CloudStrategy(StorageStrategy):
             step_id=int(row.get("step_id") or 0),
             env_id=str(row.get("env_id") or row.get("session_id") or ""),
             job_id=job_id,
+            sub_job_id=row.get("sub_job_id") or job_id,
             job_name=job_id,
             group_id=row.get("group_id") or None,
             weight_version=0,
@@ -909,7 +914,7 @@ class CloudStrategy(StorageStrategy):
             records.append(record)
             record_ids.append(record_id)
             job_id = str(row.get("job_id") or self.job_id)
-            if job_id:
+            if job_id and not row.get("sub_job_id"):
                 self._remember_record_job(record_id, job_id)
                 if row.get("session_id"):
                     self._record_session_ids[record_id] = str(row["session_id"])
@@ -941,7 +946,8 @@ class CloudStrategy(StorageStrategy):
             record, record_id = self._landing_record_from_row(row)
             records.append(record)
             record_ids.append(record_id)
-            self._remember_record_job(record_id, str(row["job_id"]))
+            if not row.get("sub_job_id"):
+                self._remember_record_job(record_id, str(row["job_id"]))
 
         upsert = getattr(self.client, "upsert_landing_batch", None)
         if not callable(upsert):
@@ -977,6 +983,7 @@ class CloudStrategy(StorageStrategy):
                 # Required by LandingRecord; SDK partial upsert excludes it.
                 "created_at": 0,
                 "job_id": job_id,
+                "sub_job_id": row.get("sub_job_id") or job_id,
             }
             for field in (
                 "step_reward",
@@ -994,7 +1001,8 @@ class CloudStrategy(StorageStrategy):
                 values["meta_json"] = json.dumps(meta_json, ensure_ascii=False, default=str)
             records.append(LandingRecord(**values))
             record_ids.append(record_id)
-            self._remember_record_job(record_id, job_id)
+            if not row.get("sub_job_id"):
+                self._remember_record_job(record_id, job_id)
 
         upsert = getattr(self.client, "upsert_landing_batch", None)
         if not callable(upsert):
@@ -1019,6 +1027,8 @@ class CloudStrategy(StorageStrategy):
         clauses: List[str] = []
         if query.job_id:
             clauses.append(f"job_id = '{_escape_sql_literal(query.job_id)}'")
+        if query.sub_job_id:
+            clauses.append(f"sub_job_id = '{_escape_sql_literal(query.sub_job_id)}'")
         if query.session_id:
             clauses.append(f"session_id = '{_escape_sql_literal(query.session_id)}'")
         if query.session_ids:
@@ -1042,7 +1052,7 @@ class CloudStrategy(StorageStrategy):
 
         default_columns = [
             "dataset_type", "dt", "id", "session_id", "step_id", "env_id",
-            "env_name", "agent_model", "job_id", "messages", "response",
+            "env_name", "agent_model", "job_id", "sub_job_id", "messages", "response",
             "chosen_trace", "rejected_trace", "ground_truth_answer",
             "reference_answer", "search_text", "step_reward", "reward", "meta_json",
             "tags", "blob_manifest", "is_terminal", "is_truncated",
@@ -1085,7 +1095,7 @@ class CloudStrategy(StorageStrategy):
                 row["meta_json"] = meta_json
                 row["request"] = meta_json.get("request")
             rows.append(row)
-            if row.get("record_id") and row.get("job_id"):
+            if not query.job_id and row.get("record_id") and row.get("job_id"):
                 self._remember_record_job(str(row["record_id"]), str(row["job_id"]))
         rows.sort(key=lambda row: (
             int(row.get("step_id") or 0),
@@ -1190,6 +1200,12 @@ class CloudStrategy(StorageStrategy):
         if self.env_manager and hasattr(self.env_manager, 'close'):
             self.env_manager.close()
 
+        self._env_configs.clear()
+        self._record_job_ids.clear()
+        self._record_session_ids.clear()
+        self.client = None
+        self.env_manager = None
+        self.s3_uploader = None
         self.initialized = False
         log.debug("Cloud strategy closed")
                 
