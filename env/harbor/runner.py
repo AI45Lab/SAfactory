@@ -256,15 +256,15 @@ def _docker_env(env: dict[str, str]) -> dict[str, str]:
 def _docker_mode() -> str:
     """Resolve the outer runtime's Docker connection mode.
 
-    ``rjob`` is the compatibility default.  Docker mode uses an already
-    running daemon (normally a mounted host socket), while Sandbox mode starts
-    the standard Docker-in-Sandbox daemon on ``/var/run/docker.sock``.
+    ``rjob`` is the compatibility default.  ``sandbox`` starts dockerd inside
+    Sysbox.  ``kata`` aliases ``docker`` to reuse the daemon started by the
+    platform inside the Kata VM.
     """
     value = os.environ.get(DOCKER_MODE_ENV, DEFAULT_DOCKER_MODE).strip().lower()
-    aliases = {"host": "docker", "dind": "rjob", "sandbox-dind": "sandbox"}
+    aliases = {"host": "docker", "kata": "docker", "dind": "rjob", "sandbox-dind": "sandbox"}
     mode = aliases.get(value, value)
     if mode not in DOCKER_MODES:
-        allowed = ", ".join(sorted(DOCKER_MODES))
+        allowed = ", ".join(sorted(DOCKER_MODES.union(aliases)))
         raise RuntimeError(
             f"{DOCKER_MODE_ENV} must be one of {allowed}; got {value!r}"
         )
@@ -437,8 +437,7 @@ class NestedDocker:
             "HARBOR_TELEMETRY": "0",
         }
 
-        # Docker mode talks to an already running daemon (normally the mounted
-        # /var/run/docker.sock) and must not start or stop that daemon.
+        # The host or Kata platform owns this daemon and its socket.
         if self.mode == "docker":
             return self._wait_ready(spec)
 
