@@ -32,6 +32,10 @@ def parse_simulation_args(argv: Sequence[str] | None = None) -> argparse.Namespa
     parser.add_argument("--agent-root", type=str, default="env", help="Directory scanned for agent YAML configs")
     parser.add_argument("--storage-type", type=str, default="sqlite", choices=["sqlite", "cloud"])
     parser.add_argument(
+        "--sub-job-size", type=int, default=None,
+        help="Sessions per Cloud sub job, in dataset order. Omit to keep a single job.",
+    )
+    parser.add_argument(
         "--db-path",
         type=str,
         default=None,

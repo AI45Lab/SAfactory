@@ -4,54 +4,38 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import uuid
-from collections import defaultdict
+from collections import defaultdict, deque
 from itertools import chain
 from pathlib import Path
-from typing import Any, Dict, List, Set, Union
+from typing import Any, Dict, List, Union
+
+from core.runtime_metadata import SAFACTORY_INTERNAL_ENV_KEY
 
 from .load_yaml import DATASET_BLOCK_END, load_yaml_configs
 
 log = logging.getLogger("yaml_aggregator")
 
-_insert_tasks: Set[asyncio.Task] = set()
-_job_db_processing_done: Dict[str, bool] = {}
+_insert_tasks: dict[str, asyncio.Task[None]] = {}
 _RESUME_CLEANUP_BATCH_SIZE = 100
 
 
-def set_job_db_processing_done(job_id: str, done: bool) -> None:
-    normalized_job_id = str(job_id or "").strip()
-    if normalized_job_id:
-        _job_db_processing_done[normalized_job_id] = bool(done)
-
-
 def is_job_db_processing_done(job_id: str) -> bool:
-    normalized_job_id = str(job_id or "").strip()
-    return bool(normalized_job_id and _job_db_processing_done.get(normalized_job_id, False))
+    task = _insert_tasks.get(job_id)
+    return task is None or task.done()
 
 
-def _schedule_insert_task(
-    job_id: str,
-    coro: Any,
-    *,
-    task_name: str,
-) -> asyncio.Task:
-    async def _runner() -> None:
-        try:
-            await coro
-        finally:
-            set_job_db_processing_done(job_id, True)
-
-    task = asyncio.create_task(_runner(), name=f"{task_name}:{job_id}")
-    _insert_tasks.add(task)
-    task.add_done_callback(_insert_tasks.discard)
-    return task
-
-
-async def _do_bulk_insert(data_manager: Any, rows: List[Dict[str, Any]], batch_size: int) -> None:
-    """Submit follow-up config batches through the public data-manager boundary."""
-    total = len(rows)
+async def _do_bulk_insert(
+    data_manager: Any,
+    rows: deque[Dict[str, Any]],
+    batch_size: int,
+    submitted: int,
+    sub_job_size: int | None,
+) -> None:
+    """Submit follow-up batches in order, releasing rows as each batch completes."""
+    total = submitted + len(rows)
     batch_size_raw = os.environ.get("AIEVOBOX_SQLITE_BULK_INSERT_BATCH_SIZE")
     pause_raw = os.environ.get("AIEVOBOX_SQLITE_BULK_INSERT_PAUSE_S")
     try:
@@ -65,16 +49,27 @@ async def _do_bulk_insert(data_manager: Any, rows: List[Dict[str, Any]], batch_s
         log.warning("Invalid bulk insert pause %r; using 0.0", pause_raw)
         pause_s = 0.0
 
-    for index in range(0, total, batch_size):
-        await data_manager.insert_environment_rows(rows[index:index + batch_size])
-        log.debug("Environment sync progress: %d/%d", min(index + batch_size, total), total)
-        if pause_s and index + batch_size < total:
+    while rows:
+        count = min(batch_size, len(rows))
+        if sub_job_size:
+            count = min(count, sub_job_size - submitted % sub_job_size)
+        await data_manager.insert_environment_rows([rows.popleft() for _ in range(count)])
+        submitted += count
+        log.debug("Environment sync progress: %d/%d", submitted, total)
+        if pause_s and rows:
             await asyncio.sleep(pause_s)
 
 
-async def wait_for_pending_inserts() -> None:
-    if _insert_tasks:
-        await asyncio.gather(*list(_insert_tasks), return_exceptions=True)
+async def wait_for_pending_inserts(job_id: str | None = None) -> None:
+    """Propagate producer errors before the launcher reports completion."""
+    jobs = list(_insert_tasks) if job_id is None else [job_id]
+    for key in jobs:
+        task = _insert_tasks.get(key)
+        if task is not None:
+            try:
+                await task
+            finally:
+                _insert_tasks.pop(key, None)
 
 
 def iter_child_yaml_files(env_root: Path):
@@ -133,6 +128,7 @@ async def sync_configs_to_db(
     rebuild_table: bool = False,
     resume: bool = False,
     repeat_dataset_sequence: bool = False,
+    sub_job_size: int | None = None,
 ) -> List[Dict[str, Any]]:
     """Synchronize configs without leaking a connection or backend client."""
     if storage_type not in {"sqlite", "cloud"}:
@@ -144,64 +140,77 @@ async def sync_configs_to_db(
     if resume and not job_id:
         raise ValueError("resume requires an explicit job_id")
     await data_manager.init()
-    set_job_db_processing_done(job_id, False)
-    try:
-        existing = await data_manager.list_environment_refs(job_id=job_id, limit=1)
-        if resume:
-            if not existing:
-                raise RuntimeError(
-                    f"cannot resume job_id={job_id!r}: no existing environment rows found"
-                )
-
-            unfinished = await data_manager.list_environment_refs(
-                job_id=job_id,
-                finished=False,
-                is_deleted=False,
-            )
-
-            set_job_db_processing_done(job_id, True)
-            log.info(
-                "Resume environment preflight: job_id=%s unfinished=%d; "
-                "finished environments will be skipped",
-                job_id,
-                len(unfinished),
-            )
-            return unfinished
-        if existing and not rebuild_table:
+    existing = await data_manager.list_environment_refs(job_id=job_id, limit=1)
+    if resume:
+        if not existing:
             raise RuntimeError(
-                f"job_id={job_id!r} already exists; use --resume to continue it "
-                "or --rebuild-table to start it over"
+                f"cannot resume job_id={job_id!r}: no existing environment rows found"
             )
-        if existing:
-            await data_manager.delete_job_rows(job_id)
 
-        rows = _expand_environment_rows(
-            job_id, yaml_configs, repeat_dataset_sequence=repeat_dataset_sequence
+        unfinished = await data_manager.list_environment_refs(
+            job_id=job_id,
+            finished=False,
+            is_deleted=False,
         )
-        startup_count = max(0, int(startup_submit_count))
-        followup_batch = max(1, int(followup_submit_batch))
-        first_batch = rows[:startup_count]
-        if first_batch:
-            await data_manager.insert_environment_rows(first_batch)
-        remaining = rows[startup_count:]
-        if remaining:
-            _schedule_insert_task(
-                job_id,
-                _do_bulk_insert(data_manager, remaining, followup_batch),
-                task_name=f"{storage_type}-env-sync",
-            )
-        else:
-            set_job_db_processing_done(job_id, True)
-        log.debug(
-            "Environment sync scheduled: initial=%d remaining=%d job_id=%s",
-            len(first_batch),
-            len(remaining),
+
+        log.info(
+            "Resume environment preflight: job_id=%s unfinished=%d; "
+            "finished environments will be skipped",
             job_id,
+            len(unfinished),
         )
-        return []
-    except Exception:
-        set_job_db_processing_done(job_id, True)
-        raise
+        return unfinished
+    if existing and not rebuild_table:
+        raise RuntimeError(
+            f"job_id={job_id!r} already exists; use --resume to continue it "
+            "or --rebuild-table to start it over"
+        )
+
+    rows = _expand_environment_rows(
+        job_id, yaml_configs, repeat_dataset_sequence=repeat_dataset_sequence
+    )
+    startup_count = max(0, int(startup_submit_count))
+    shards = None
+    if storage_type == "cloud":
+        size = sub_job_size or len(rows)
+        if len(rows) > size:
+            from wt_sdk import plan_shards
+
+            shards = plan_shards(job_id, math.ceil(len(rows) / size))
+            startup_count = min(max(1, startup_count), size)
+
+        # Assign only after replica/epoch ordering is final. Replicas share nested params.
+        for index, row in enumerate(rows):
+            params = row["env_params"]
+            params[SAFACTORY_INTERNAL_ENV_KEY] = {
+                **params.get(SAFACTORY_INTERNAL_ENV_KEY, {}),
+                "sub_job_id": shards[index // size] if shards else job_id,
+            }
+            if shards:
+                row["sub_job_ids"] = shards
+
+    if existing:
+        await data_manager.delete_job_rows(job_id)
+
+    first_batch = rows[:startup_count]
+    if first_batch:
+        await data_manager.insert_environment_rows(first_batch)
+    if shards and await data_manager.get_sub_job_ids(job_id) != shards:
+        raise RuntimeError(f"Sub job registration mismatch for job_id={job_id!r}")
+
+    del rows[:startup_count]
+    if rows:
+        _insert_tasks[job_id] = asyncio.create_task(
+            _do_bulk_insert(
+                data_manager, deque(rows), followup_submit_batch, len(first_batch), sub_job_size,
+            ),
+            name=f"{storage_type}-env-sync:{job_id}",
+        )
+    log.debug(
+        "Environment sync scheduled: initial=%d remaining=%d job_id=%s",
+        len(first_batch), len(rows), job_id,
+    )
+    return []
 
 
 async def delete_resume_session_steps(

@@ -36,6 +36,7 @@ class GatewaySessionBinding:
     dataset: Any = None
     environment_checked: bool = False
     environment_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
+    sub_job_id: str | None = None
 
     def close(self, reason: str, closed_at: datetime) -> None:
         self.status = "closed"

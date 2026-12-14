@@ -183,6 +183,10 @@ class DataManager:
             is_deleted=is_deleted,
         ))
 
+    async def get_sub_job_ids(self, job_id: str) -> Optional[List[str]]:
+        """Read registered Cloud shards after the first environment batch."""
+        return await self._strategy.get_sub_job_ids(job_id)
+
     async def insert_environment_rows(self, rows: List[Dict[str, Any]]) -> List[str]:
         """Insert environment rows through the configured DAO."""
         normalized = []
@@ -382,6 +386,7 @@ class DataManager:
             "is_truncated", "is_session_completed",
         }
         if self.storage_type == "cloud":
+            identity_fields.add("sub_job_id")
             reward_fields.add("eval")
         normalized: List[Dict[str, Any]] = []
         seen_keys: set[tuple[str, str]] = set()
@@ -422,6 +427,7 @@ class DataManager:
         session_id: str,
         *,
         job_id: Optional[str] = None,
+        sub_job_id: Optional[str] = None,
         record_id: Optional[str] = None,
         record_ids: Optional[List[str]] = None,
         step_id: Optional[int] = None,
@@ -434,6 +440,7 @@ class DataManager:
         """Return persisted rows for one session in the requested order."""
         return await self._strategy.list_session_step_rows(SessionStepQuery(
             job_id=job_id or self.job_id or None,
+            sub_job_id=sub_job_id,
             session_id=session_id,
             record_id=record_id,
             record_ids=tuple(record_ids or ()),

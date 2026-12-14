@@ -205,27 +205,30 @@ class RuntimeAgentPool:
                 pending = sum(key not in self._pool and not task.done() for task, key in self._pending.items())
                 if len(self._pool) + pending >= self._pool_size:
                     return None
-            if self._closing:
-                return None
-            next_row = self._retry_rows.popleft() if self._retry_rows else await self._repo.reserve_one(
-                fetch_batch_size=self._repo_fetch_batch_size(),
-                wait_for_rows=True,
-                max_wait_s=self._row_wait_timeout_s,
-                fetch_timeout_s=self._row_fetch_timeout_s,
-            )
-            if self._closing:
-                return None
-            if not next_row:
-                log.debug("close_and_refill: DB rows exhausted for %s pool", self._allocator.runtime)
-                return None
-            task = self._start_fill(next_row)
-        if self._on_ready is not None:
+            task = await self._start_replacement()
+        if task is None or self._on_ready is not None:
             # _pending owns the allocation; on_ready publishes its lease and
             # reset() cancels it on shutdown. An old worker's refill deadline
             # must not cancel a replacement waiting for a startup slot.
             return None
         # Without a ready callback, the caller owns the replacement.
         return await task
+
+    async def _start_replacement(self) -> Optional[asyncio.Task]:
+        if self._closing or self._allocation_error is not None:
+            return None
+        next_row = self._retry_rows.popleft() if self._retry_rows else await self._repo.reserve_one(
+            fetch_batch_size=self._repo_fetch_batch_size(),
+            wait_for_rows=True,
+            max_wait_s=self._row_wait_timeout_s,
+            fetch_timeout_s=self._row_fetch_timeout_s,
+        )
+        if self._closing or self._allocation_error is not None:
+            return None
+        if not next_row:
+            log.debug("close_and_refill: DB rows exhausted for %s pool", self._allocator.runtime)
+            return None
+        return self._start_fill(next_row)
 
     def _schedule_release_entry(self, entry: PoolEntry, *, succeeded: bool) -> None:
         task = asyncio.create_task(
@@ -302,7 +305,7 @@ class RuntimeAgentPool:
                     return None
                 if self._allocation_error is not None:
                     raise self._allocation_error
-                return await self._fill_slot_once(row)
+                entry = await self._fill_slot_once(row)
         except RuntimeConfigurationError as exc:
             if self._closing:
                 return None
@@ -322,6 +325,12 @@ class RuntimeAgentPool:
             elif not self._closing and self._allocation_error is None:
                 log.error("giving up %s lease %s/%s after %d cancelled allocations", self._allocator.runtime, *key, attempts)
             raise
+
+        if entry is None and self._allocator.runtime == "sandbox" and self._on_ready is not None:
+            # This task still owns one pending slot. Hand it to the next row
+            # outside the startup semaphore, before this task finishes.
+            await self._start_replacement()
+        return entry
 
     async def _fill_slot_once(self, row: Dict[str, Any]) -> Optional[PoolEntry]:
         env_name = str(row.get("env_name", "")).strip()

@@ -534,6 +534,12 @@ def load_simulation_run_config(args: Any) -> SimulationRunConfig:
     agent_start_config = getattr(args, "agent_start_config", None)
 
     storage_type = str(args.storage_type or "sqlite").strip().lower()
+    sub_job_size = getattr(args, "sub_job_size", None)
+    if sub_job_size is not None:
+        if storage_type != "cloud":
+            raise ValueError("--sub-job-size requires --storage-type cloud")
+        if sub_job_size <= 0:
+            raise ValueError("--sub-job-size must be positive")
     stop_after_success_score = getattr(args, "stop_after_success_score", None)
     if stop_after_success_score is not None:
         if storage_type != "cloud":
@@ -664,6 +670,7 @@ def load_simulation_run_config(args: Any) -> SimulationRunConfig:
         rl_group_size=int(args.rl_group_size),
         rl_epoch=max(1, int(args.rl_epoch)),
         repeat_dataset_sequence=bool(getattr(args, "repeat_dataset_sequence", False)),
+        sub_job_size=sub_job_size,
         stop_after_success_score=stop_after_success_score,
         evaluation_enabled=bool(args.evaluation_enabled),
         circuit_breaker_enabled=bool(getattr(args, "circuit_breaker", True)),
