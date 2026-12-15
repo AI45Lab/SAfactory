@@ -1,10 +1,11 @@
 # runner.py 每个 episode 填三个占位符：{{task_path}}、{{job_name}}、{{gateway_url}}。
 
-# Codex 模板。与 claude-code / opencode 的两个模板的差异只有三处：
+# Codex 模板。与 claude-code / opencode 的两个模板的差异只有四处：
 #   1. 挂载 codex binary 和模型目录 JSON；
 #   2. kwargs.config 用内联对象声明模型元数据（Harbor 会合并 Gateway 地址后写入
 #      $CODEX_HOME/config.toml）；
-#   3. kwargs.web_search: disabled。
+#   3. kwargs.web_search: disabled；
+#   4. kwargs.config 声明自定义 model provider，关闭 WebSocket 和远端压缩。
 job_name: {{job_name}}
 jobs_dir: harbor/jobs
 n_attempts: 1
@@ -57,6 +58,24 @@ agents:
       # 导致会话结束；省略该字段后该模型不注册 apply_patch，改用 shell 命令编辑文件。
       # DeepSeek-V4.1-Flash 条目保留 freeform，该模型能正常返回 custom_tool_call。
       config:
+        # 自部署模型不支持 Responses WebSocket 和远端压缩，因此不用内置 openai
+        # provider（它会先尝试 WebSocket，压缩时发 compaction_trigger），改用
+        # 自定义 provider：不尝试 WebSocket，压缩走本地摘要（普通 POST /responses）。
+        # base_url 只是占位，Harbor 会用 env.OPENAI_BASE_URL（{{gateway_url}}）覆盖；
+        # env_key 与下面 env 段注入的变量名一致。
+        model_provider: pjlab
+        model_providers:
+          pjlab:
+            name: pjlab
+            base_url: https://token.pjlab.org.cn/v1
+            env_key: OPENAI_API_KEY
+            wire_api: responses
+            supports_websockets: false
+            # codex 0.174 起才识别 capabilities；0.147.0 会忽略这一段，不报错。
+            # 不要改用 features.remote_compaction_v2: false：0.147.0 的内置 openai
+            # provider 上它只会把压缩改为 POST /responses/compact，仍是远端压缩。
+            capabilities:
+              remote_compaction: unsupported
         model_catalog_json: /opt/safactory-codex-config/models.json
         model_context_window: 524288
         model_auto_compact_token_limit: 409600
