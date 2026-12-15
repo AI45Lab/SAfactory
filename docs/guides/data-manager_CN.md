@@ -1,8 +1,6 @@
 # 数据管理器
 
-Safactory v2 通过 `core.data_manager` 记录任务行和 session 行。默认本地后端是 `sqlite://env_trajs.db`；cloud 模式交给 `wt-data-gateway` 默认配置。
-
-存储边界保持精简：Gateway 负责构造轨迹行并在 session close 时 drain/flush，Evaluator 负责行分类及最终奖励 upsert，Manager 负责未评测 session 的兜底完成逻辑，SQLite/Cloud strategy 只负责行持久化。YAML 聚合和消息图片持久化仍保留在 `core.data_manager`。
+Safactory v2 通过 `core.data_manager` 记录任务环境行与轨迹 session 行。默认本地后端为 SQLite（`sqlite://env_trajs.db`）；`cloud` 模式通过 `wt-data-platform-sdk` 使用 GPFS（`landing` / `env-config`）与 S3（`serving`）三角色 URI 配置，详见 [Cloud (GPFS + S3) + LanceDB 存储](S3+LanceDB-storage_CN.md)。
 
 使用 SQLite 时，这两处必须一致：
 
@@ -23,7 +21,7 @@ storage_config:
 | 后端 | 用途 | 说明 |
 |------|------|------|
 | `sqlite` | 本地开发、smoke test、单机评测。 | 自包含 DB 文件。Gateway 和 launcher 必须使用同一 URI。 |
-| `cloud` | 集群/RJob 运行。 | `--db-path` 会被忽略，使用 `wt-data-gateway` 默认 DB URI 和表。 |
+| `cloud` | 集群 / RJob / Sandbox 大规模运行。 | `--db-path` 会被忽略；使用 `wt-data-platform-sdk` 的 `WT_SDK_LANDING_DB_URI`、`WT_SDK_SERVING_DB_URI`、`WT_SDK_ENV_CONFIG_DB_URI` 与 `WT_SDK_PROFILE`（`test` 对应 `landing_test` / `env_test`，`production` 对应 `wt_landing`）。 |
 
 默认启用缓冲写入。调试写入顺序时可用 `--disable-buffer` 关闭。
 
@@ -83,19 +81,6 @@ storage_config:
 | Runtime/direct step | 没有特殊 event type | 记录为 trainable 时为 `true` | 自定义 runtime 或 data manager 调用方。 |
 
 Evaluator 和 RL Buffer Server 会有意忽略非 trainable event 行。
-
-## Dataset 展开
-
-`core.data_manager.load_yaml` 会按以下方式展开 agent config：
-
-1. 读取 `environments`。
-2. 读取可选 dataset 文件。
-3. 对每条 dataset row 复制 `env_params`。
-4. 将 `env_params.dataset` 设置为该 row。
-5. 注入 config path、dataset path、dataset name 和 load mode 等内部元数据。
-6. 为该 dataset item 创建 `env_num` 行。
-
-支持的数据格式包括 JSON 数组、JSONL、YAML list 和 parquet。相对 dataset 路径从 agent config 所在目录解析。
 
 ## 查询示例
 
@@ -183,11 +168,10 @@ sqlite3 env_trajs.db "
 
 ## 维护
 
-SQLite strategy 会创建运行时索引：
-
-- `idx_job_environments_job_deleted_id` on `(job_id, is_deleted, id)`。
-- `idx_session_steps_job_trainable_id` on `(job_id, is_trainable, id)`。
-
 已有 `job_id` 必须显式选择 `--resume` 或 `--rebuild-table`。前者会删除未完成环境的旧 landing 行，后者删除当前任务的环境配置和 landing 行；两个参数不能同时使用。
 
 Cloud landing 删除默认关闭：必须用 `--confirm-cloud-delete-job-id` 精确确认任务，并输出解析后的 profile、DB URI、landing 表、过滤条件和预检行数。生产目标还必须提供 `--confirm-production`。serving 的发布与撤回完全属于数据平台职责；该流程不会查询或修改 serving 表。
+
+## 内部架构与实现细节
+
+关于 `core.data_manager` 的内部分层（`DataManager`、`StorageFactory`、`contracts.py`、`SessionStepUpsertBatcher`、`CloudStrategy` 字段映射、SQLite 索引及 Dataset 展开流程），请参见 [Data Manager 内部实现归档](../archive/data-manager-internals.md)。

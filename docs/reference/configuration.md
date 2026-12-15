@@ -9,16 +9,16 @@ Safactory v2 uses several explicit configuration surfaces:
 5. Optional global RJob config passed with `--rjob-config`.
 6. Optional global Sandbox config passed with `--sandbox-config`.
 
-`--mode` accepts `docker`, `rjob`, or `sandbox`. See [Sandbox mode](sandbox-mode.md) for the third runtime.
+`--mode` accepts `docker`, `rjob`, or `sandbox`. See [Sandbox mode](../internal/sandbox-mode.md) for the third runtime.
 
 For a local SQLite run, gateway and launcher must share the same DB URI.
 
 ## Minimal Local Geo3K Run
 
-Start gateway:
+Start gateway (see `configs/config.gateway.example.yaml` for the template):
 
 ```bash
-python -m gateway --config gateway/config.local.yaml
+python -m gateway --config configs/config.gateway.local.yaml
 ```
 
 Run the standard Geo3K adapter:
@@ -48,11 +48,11 @@ For the first smoke test, use `env/geo3k/datasets/geo3k_sample.jsonl` in a local
 | Runtime | `--mode` | `docker` | Runtime allocator: `docker`, `rjob`, or `sandbox`. |
 | Config | `--agent-config` | `None` | Path to one agent task YAML. |
 | Config | `--agent-root` | `env` | Directory scanned for child YAML files when `--agent-config` is not set. Invalid YAMLs are skipped with warnings. |
-| Config | `--agent-start-config` | `None` | YAML that defines how each agent runtime starts in Docker and optionally RJob. |
+| Config | `--agent-start-config` | `None` | YAML that defines how each agent runtime starts in Docker, RJob, or Sandbox. |
 | Config | `--rjob-config` | `config.yaml` | Global RJob connection and auth config. |
-| Config | `--sandbox-config` | `config.yaml` | Global OpenSandbox/Brainbox connection and Environment config. |
+| Config | `--sandbox-config` | `config.yaml` | Global OpenSandbox/Brainbox connection and policy config. |
 | Storage | `--storage-type` | `sqlite` | `sqlite` or `cloud`. |
-| Storage | `--db-path` | `sqlite://env_trajs.db` for SQLite | SQLite DB URI. Ignored by cloud storage. |
+| Storage | `--db-path` | `sqlite://env_trajs.db` for SQLite | SQLite DB URI. Ignored in cloud mode, which uses `wt-data-platform-sdk` environment variables. |
 | Gateway | `--gateway-base-url` | `http://127.0.0.1:8080/v1/sessions` | Gateway session root. Override this to match your gateway port. |
 | LLM | `--llm-model` | `default` | Gateway route key used by agent rollouts. |
 | LLM | `--llm-temperature` | `0.3` | Sampling temperature passed to agent runtimes. |
@@ -61,54 +61,23 @@ For the first smoke test, use `env/geo3k/datasets/geo3k_sample.jsonl` in a local
 | Pool | `--multiplier` | `1.2` | Warm-pool multiplier. |
 | Pool | `--max-workers` | `0` | Worker count cap. `0` uses warm-pool size. |
 
-## Full CLI Reference
+## Common Operational & Advanced CLI Flags
+
+Below are the most commonly adjusted recovery, Docker image, RL/evaluation, and circuit-breaker flags. The exhaustive CLI flag reference is archived in [Launcher Full CLI Reference](../archive/configuration-full-cli.md); you can also run `python launcher.py --help` for the live flag list:
 
 | Category | Flag | Default | Description |
 |----------|------|---------|-------------|
-| Storage | `--rebuild-table` / `--no-rebuild-table` | `false` | Delete configs and landing trajectories for the current `job_id`, then start over. Mutually exclusive with `--resume`; Cloud safety gates apply. |
-| Storage | `--resume` | `false` | Resume an existing `job_id`, deleting stale landing rows for unfinished environments before continuing. Cloud safety gates apply. |
-| Storage | `--confirm-cloud-delete-job-id` | empty | Exact `job_id` confirmation required for Cloud resume/rebuild deletion. |
-| Storage | `--confirm-production` | `false` | Additional acknowledgement required when the resolved Cloud profile/table is production. |
-| Storage | `--disable-buffer` | buffer enabled | Disable buffered writes. |
-| Storage | `--buffer-size` | `100` | Write buffer capacity. |
-| Storage | `--flush-interval` | `5.0` | Write buffer flush interval in seconds. |
-| Docker | `--docker-bin` | `docker` | Docker executable. |
-| Docker | `--docker-pull-policy` | `never` | `never` or `always`. |
-| Docker | `--docker-startup-concurrency` | `8` | Max concurrent Docker startup operations. |
+| Storage | `--resume` / `--rebuild-table` | `false` | Resume an existing `job_id` or delete and rebuild (mutually exclusive; Cloud deletion requires `--confirm-cloud-delete-job-id` and `--confirm-production` for production). |
+| Storage | `--resume-clean-files-root` | `""` | Launcher-visible results root required by RJob resume cleanup; only `<root>/<job_id>/<session_id>` directories are removed. |
+| Docker | `--docker-image-archive-dir` | `""` | Directory containing Docker image archives named `<repository>-<tag>.tar[.gz]`. |
+| Docker | `--cleanup-docker-image` / `--no-cleanup-docker-image` | `false` | Remove images loaded from `--docker-image-archive-dir` after their containers finish. |
 | Docker | `--cleanup-docker-container` / `--no-cleanup-docker-container` | `true` | Remove rollout containers after completion. |
-| Docker | `--cleanup-stale-docker-containers` / `--no-cleanup-stale-docker-containers` | `true` | Remove stale Safactory containers for the same job at startup. |
-| Timeout | `--agent-start-timeout-s` | `600.0` | Inner agent runtime timeout. |
-| Timeout | `--agent-start-timeout-grace-s` | `120.0` | Extra outer timeout budget. |
-| Timeout | `--container-refill-timeout-s` | `300.0` | Max time to release and replace one runtime resource. |
-| Timeout | `--row-wait-timeout-s` | `60.0` | Max time to wait for new DB rows while refilling. |
-| Timeout | `--row-fetch-timeout-s` | `30.0` | Max time for one scheduler DB fetch. |
-| Timeout | `--gateway-close-timeout-s` | `120.0` | Total timeout for polling gateway close completion. |
-| Timeout | `--gateway-close-retries` | `1` | Deprecated compatibility option; close polling is bounded by its total timeout. |
-| Timeout | `--gateway-close-retry-backoff-s` | `10.0` | Initial gateway close retry backoff (capped at 40 seconds). |
-| Timeout | `--shutdown-timeout-s` | `120.0` | Max launcher shutdown time. |
-| Docker timeout | `--docker-command-timeout-s` | `300.0` | Default Docker lifecycle command timeout. |
-| Docker timeout | `--docker-start-timeout-s` | `300.0` | Docker run/copy startup timeout. |
-| Docker timeout | `--docker-remove-timeout-s` | `120.0` | Docker remove timeout. |
-| Docker timeout | `--docker-stop-timeout-s` | `10.0` | Docker stop grace period. |
-| Docker timeout | `--docker-inspect-timeout-s` | `10.0` | Docker inspect timeout. |
-| Docker timeout | `--docker-remove-retries` | `3` | Container removal retries. |
-| Docker timeout | `--docker-remove-retry-delay-s` | `2.0` | Delay between removal retries. |
-| Docker timeout | `--docker-lifecycle-timeout-s` | `60.0` | Optional per-container cleanup and healthcheck timeout. |
 | Evaluation | `--enable-evaluation` | `false` | Run evaluator flow after rollout. |
-| RL | `--rl-group-size` | `0` | Override each YAML environment group's `env_num`. |
-| RL | `--rl-epoch` | `1` | Duplicate environment configs for multiple rollout epochs. |
-| Circuit breaker | `--circuit-breaker` / `--no-circuit-breaker` | `true` | Stop scheduling when recent failures/timeouts exceed thresholds. |
-| Circuit breaker | `--circuit-breaker-window` | `50` | Sliding window size. |
-| Circuit breaker | `--circuit-breaker-min-samples` | `20` | Minimum samples before opening. |
-| Circuit breaker | `--circuit-breaker-failure-rate` | `0.8` | Failure-rate threshold. |
-| Circuit breaker | `--circuit-breaker-timeout-rate` | `0.5` | Timeout-rate threshold. |
-| Circuit breaker | `--circuit-breaker-consecutive-timeouts` | `5` | Consecutive timeout threshold. |
-| Logging | `--log-dir` | `logs` | Run log root. |
-| Logging | `--run-name` | empty | Optional run directory prefix. |
-| Logging | `--console-log-level` | `INFO` | Console log level. |
-| Logging | `--file-log-level` | `DEBUG` | File log level. |
-| Logging | `--log-backup-count` | `20` | Recent log directories to keep. |
-| Logging | `--debug-log` | `false` | Enable selected debug storage loggers. |
+| RL / Eval | `--rl-group-size` / `--rl-epoch` | `0` / `1` | Override each YAML group's `env_num` / duplicate configs for multiple epochs. |
+| RL / Eval | `--repeat-dataset-sequence` | `false` | Generate all rows of each dataset once per replica within each epoch. |
+| RL / Eval | `--stop-after-success-score SCORE` | `None` | Cloud only. Mark the group's existing environment rows finished when a committed evaluation score reaches this threshold (0–10). |
+| Circuit breaker | `--circuit-breaker` / `--no-circuit-breaker` | `true` | Stop scheduling when recent failures/timeouts exceed thresholds. Defaults: `--circuit-breaker-window 300`, `--circuit-breaker-min-samples 300`, `--circuit-breaker-failure-rate 0.99`, `--circuit-breaker-timeout-rate 0.5`, `--circuit-breaker-consecutive-timeouts 5`. |
+| Logging | `--log-dir` / `--run-name` / `--console-log-level` | `logs` / `""` / `INFO` | Control run log directory and verbosity. |
 
 ## Gateway Config
 

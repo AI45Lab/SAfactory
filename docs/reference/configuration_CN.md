@@ -9,16 +9,16 @@ Safactory 有几类明确的配置入口：
 5. 可选的 `--rjob-config` 全局 RJob 配置。
 6. 可选的 `--sandbox-config` 全局 Sandbox 配置。
 
-`--mode` 支持 `docker`、`rjob` 和 `sandbox`。第三种运行时详见 [Sandbox 模式](sandbox-mode_CN.md)。
+`--mode` 支持 `docker`、`rjob` 和 `sandbox`。第三种运行时详见 [Sandbox 模式](../internal/sandbox-mode_CN.md)。
 
 本地 SQLite 运行时，gateway 和 launcher 必须共享同一个 DB URI。
 
 ## 最小本地 Geo3K 运行
 
-启动 gateway：
+启动 gateway（配置模板见 `configs/config.gateway.example.yaml`）：
 
 ```bash
-python -m gateway --config gateway/config.local.yaml
+python -m gateway --config configs/config.gateway.local.yaml
 ```
 
 运行标准 Geo3K adapter：
@@ -50,9 +50,9 @@ python launcher.py \
 | Config | `--agent-root` | `env` | 未设置 `--agent-config` 时扫描子目录 YAML。无法解析的 YAML 会 warning 后跳过。 |
 | Config | `--agent-start-config` | `None` | 定义每个 agent runtime 如何以 Docker、RJob 或 Sandbox 启动。 |
 | Config | `--rjob-config` | `config.yaml` | 全局 RJob 连接和鉴权配置。 |
-| Config | `--sandbox-config` | `config.yaml` | 全局 OpenSandbox/Brainbox 连接与 Environment 配置。 |
+| Config | `--sandbox-config` | `config.yaml` | 全局 OpenSandbox/Brainbox 连接与策略配置。 |
 | Storage | `--storage-type` | `sqlite` | `sqlite` 或 `cloud`。 |
-| Storage | `--db-path` | SQLite 下为 `sqlite://env_trajs.db` | SQLite DB URI。Cloud storage 会忽略。 |
+| Storage | `--db-path` | SQLite 下为 `sqlite://env_trajs.db` | SQLite DB URI。Cloud 模式会忽略并改用 `wt-data-platform-sdk` 环境变量。 |
 | Gateway | `--gateway-base-url` | `http://127.0.0.1:8080/v1/sessions` | Gateway session root。需要按实际 gateway 端口覆盖。 |
 | LLM | `--llm-model` | `default` | Agent rollout 使用的 gateway route key。 |
 | LLM | `--llm-temperature` | `0.3` | 传给 agent runtime 的采样温度。 |
@@ -61,54 +61,23 @@ python launcher.py \
 | Pool | `--multiplier` | `1.2` | Warm-pool 倍率。 |
 | Pool | `--max-workers` | `0` | Worker 数上限。`0` 使用 warm-pool size。 |
 
-## 完整 CLI 参考
+## 常用运维与高级 CLI 参数
+
+以下列出最常调整的恢复、Docker 镜像、RL/评测与熔断参数；完整参数清单已归档至 [Launcher 完整 CLI 参考](../archive/configuration-full-cli.md)，也可随时运行 `python launcher.py --help` 查看最新定义：
 
 | 类别 | 参数 | 默认值 | 说明 |
 |------|------|--------|------|
-| Storage | `--rebuild-table` / `--no-rebuild-table` | `false` | 删除当前 `job_id` 的配置和 landing 轨迹后重头运行。不能与 `--resume` 同时使用；Cloud 会执行安全门检查。 |
-| Storage | `--resume` | `false` | 续跑已有 `job_id`，继续前会删除未完成环境的旧 landing 行；Cloud 会执行安全门检查。 |
-| Storage | `--confirm-cloud-delete-job-id` | 空 | Cloud resume/rebuild 删除前必须精确确认的 `job_id`。 |
-| Storage | `--confirm-production` | `false` | 解析出的 Cloud profile/表为生产环境时必须额外确认。 |
-| Storage | `--disable-buffer` | buffer 启用 | 禁用缓冲写入。 |
-| Storage | `--buffer-size` | `100` | 写入缓冲区容量。 |
-| Storage | `--flush-interval` | `5.0` | 写入缓冲刷新间隔，单位秒。 |
-| Docker | `--docker-bin` | `docker` | Docker 可执行文件。 |
-| Docker | `--docker-pull-policy` | `never` | `never` 或 `always`。 |
-| Docker | `--docker-startup-concurrency` | `8` | Docker 启动操作最大并发。 |
-| Docker | `--cleanup-docker-container` / `--no-cleanup-docker-container` | `true` | 完成后删除 rollout 容器。 |
-| Docker | `--cleanup-stale-docker-containers` / `--no-cleanup-stale-docker-containers` | `true` | 启动时清理同 job 的旧 Safactory 容器。 |
-| Timeout | `--agent-start-timeout-s` | `600.0` | Agent runtime 内层超时。 |
-| Timeout | `--agent-start-timeout-grace-s` | `120.0` | 外层额外超时预算。 |
-| Timeout | `--container-refill-timeout-s` | `300.0` | 释放并补充一个运行时资源的最大时间。 |
-| Timeout | `--row-wait-timeout-s` | `60.0` | refill 时等待新增 DB 行的最大时间。 |
-| Timeout | `--row-fetch-timeout-s` | `30.0` | 单次 scheduler DB fetch 最大时间。 |
-| Timeout | `--gateway-close-timeout-s` | `120.0` | 轮询 Gateway close 完成状态的总超时。 |
-| Timeout | `--gateway-close-retries` | `1` | 已弃用的兼容参数；close 轮询由总超时控制。 |
-| Timeout | `--gateway-close-retry-backoff-s` | `10.0` | Gateway close 初始重试退避（最高 40 秒）。 |
-| Timeout | `--shutdown-timeout-s` | `120.0` | Launcher shutdown 最大时间。 |
-| Docker timeout | `--docker-command-timeout-s` | `300.0` | 默认 Docker 生命周期命令超时。 |
-| Docker timeout | `--docker-start-timeout-s` | `300.0` | Docker run/copy 启动超时。 |
-| Docker timeout | `--docker-remove-timeout-s` | `120.0` | Docker remove 超时。 |
-| Docker timeout | `--docker-stop-timeout-s` | `10.0` | Docker stop grace period。 |
-| Docker timeout | `--docker-inspect-timeout-s` | `10.0` | Docker inspect 超时。 |
-| Docker timeout | `--docker-remove-retries` | `3` | 删除容器重试次数。 |
-| Docker timeout | `--docker-remove-retry-delay-s` | `2.0` | 删除重试间隔。 |
-| Docker timeout | `--docker-lifecycle-timeout-s` | `60.0` | 可选 per-container cleanup 和 healthcheck 超时。 |
-| Evaluation | `--enable-evaluation` | `false` | Rollout 后运行 evaluator flow。 |
-| RL | `--rl-group-size` | `0` | 覆盖每个 YAML 环境组的 `env_num`。 |
-| RL | `--rl-epoch` | `1` | 为多个 rollout epoch 复制环境配置。 |
-| Circuit breaker | `--circuit-breaker` / `--no-circuit-breaker` | `true` | 最近失败/超时超过阈值时停止调度。 |
-| Circuit breaker | `--circuit-breaker-window` | `50` | 滑动窗口大小。 |
-| Circuit breaker | `--circuit-breaker-min-samples` | `20` | 打开前所需最小样本数。 |
-| Circuit breaker | `--circuit-breaker-failure-rate` | `0.8` | 失败率阈值。 |
-| Circuit breaker | `--circuit-breaker-timeout-rate` | `0.5` | 超时率阈值。 |
-| Circuit breaker | `--circuit-breaker-consecutive-timeouts` | `5` | 连续超时阈值。 |
-| Logging | `--log-dir` | `logs` | 运行日志根目录。 |
-| Logging | `--run-name` | 空 | 可选运行目录前缀。 |
-| Logging | `--console-log-level` | `INFO` | 控制台日志级别。 |
-| Logging | `--file-log-level` | `DEBUG` | 文件日志级别。 |
-| Logging | `--log-backup-count` | `20` | 保留的最近日志目录数。 |
-| Logging | `--debug-log` | `false` | 启用部分 debug 存储日志。 |
+| Storage | `--resume` / `--rebuild-table` | `false` | 续跑已有 `job_id` 或删表重建（互斥；Cloud 删除需配合 `--confirm-cloud-delete-job-id` 与生产 `--confirm-production`）。 |
+| Storage | `--resume-clean-files-root` | `""` | RJob resume 清理所需的 Launcher 可见结果根目录；仅删除 `<root>/<job_id>/<session_id>`。 |
+| Docker | `--docker-image-archive-dir` | `""` | 存放 `<repository>-<tag>.tar[.gz]` 离线镜像归档文件的目录。 |
+| Docker | `--cleanup-docker-image` / `--no-cleanup-docker-image` | `false` | 容器结束后是否删除从 `--docker-image-archive-dir` 加载的镜像。 |
+| Docker | `--cleanup-docker-container` / `--no-cleanup-docker-container` | `true` | 完成后是否删除 rollout 容器。 |
+| Evaluation | `--enable-evaluation` | `false` | Rollout 后运行 evaluator 流程。 |
+| RL / Eval | `--rl-group-size` / `--rl-epoch` | `0` / `1` | 覆盖每组 `env_num` / 复制多个 rollout epoch。 |
+| RL / Eval | `--repeat-dataset-sequence` | `false` | 在每个 epoch 内按 replica 完整重复一次数据集序列。 |
+| RL / Eval | `--stop-after-success-score SCORE` | `None` | 仅 Cloud 模式有效：当已提交评测分数达到该阈值（0–10）时，将同组剩余环境行标为已完成。 |
+| Circuit breaker | `--circuit-breaker` / `--no-circuit-breaker` | `true` | 失败/超时超阈值时停止调度。默认参数：`--circuit-breaker-window 300`、`--circuit-breaker-min-samples 300`、`--circuit-breaker-failure-rate 0.99`、`--circuit-breaker-timeout-rate 0.5`、`--circuit-breaker-consecutive-timeouts 5`。 |
+| Logging | `--log-dir` / `--run-name` / `--console-log-level` | `logs` / `""` / `INFO` | 控制运行日志目录与输出级别。 |
 
 ## Gateway 配置
 
@@ -293,3 +262,12 @@ rjob:
 | `SAFACTORY_GATEWAY_LOG_PATH` | Gateway 服务日志路径。 |
 | `AIEVOBOX_SQLITE_BULK_INSERT_BATCH_SIZE` | 覆盖 SQLite 后台环境行插入 batch size。 |
 | `AIEVOBOX_SQLITE_BULK_INSERT_PAUSE_S` | SQLite 后台插入 batch 之间的暂停时间。 |
+
+## 常见问题
+
+| 现象 | 处理方式 |
+|------|----------|
+| `unrecognized arguments: --env-config` | v2 使用 `--agent-config`，不再使用旧的 `--env-config`。 |
+| `unrecognized arguments: --llm-base-url` | 模型端点配置在 Gateway 的 `llm_routes` 中；launcher 仅通过 `--llm-model` 指定 route key。 |
+| Gateway 与 launcher 启动正常但 evaluator 读不到行 | 检查 Gateway 的 `storage_config.db_url` 是否与 launcher 的 `--db-path` 完全一致。 |
+| Docker runtime 无法访问本机 localhost 上的 Gateway | 在 `extra_args` 中添加 `--add-host=host.docker.internal:host-gateway`，并在 runtime 内使用下发的 Gateway session URL。 |
