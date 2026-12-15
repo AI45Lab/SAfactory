@@ -17,7 +17,7 @@ container:
     PYTHONDONTWRITEBYTECODE: "1"
     PYTHONUNBUFFERED: "1"
     # runner 在 Sandbox 内启动 dockerd，verifier 也通过这个 socket 调 docker。
-    SAFACTORY_DOCKER_MODE: sandbox
+    SAFACTORY_DOCKER_MODE: sandbox # options like kata, sandbox
     DOCKER_HOST: unix:///var/run/docker.sock
     NO_PROXY: 127.0.0.1,localhost,10.0.0.0/8,100.96.0.0/12,172.16.0.0/12,192.168.0.0/16,.pjlab.org.cn,.pjh-service.org.cn
     no_proxy: 127.0.0.1,localhost,10.0.0.0/8,100.96.0.0/12,172.16.0.0/12,192.168.0.0/16,.pjlab.org.cn,.pjh-service.org.cn
@@ -45,7 +45,7 @@ sandbox:
   extensions:
     project: ailab-evobox
     # Docker-in-Sandbox 必需。
-    runtimeClassName: sysbox-runc
+    runtimeClassName: sysbox-runc # options like kata, sysbox-runc
   # >= launcher --agent-start-timeout-s + grace（22800 + 120）。
   command_timeout_s: 23100
   # lifecycle_minutes * 60 >= command_timeout_s + 600（23700 s = 395 min）；上限 1440。
