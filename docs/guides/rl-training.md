@@ -159,13 +159,7 @@ Set `AIEVOBOX_GATEWAY_AUTOSTART=0` only when an external Gateway is already runn
 - Gateway `llm_routes` contains the route key named by `RL_MODEL`.
 - Gateway storage matches `AIEVOBOX_DB_URL`.
 
-- `AIEVOBOX_DB_URL` as its storage DB, matching `launcher.py --db-path`.
-- `RL_MODEL` as the Gateway route key.
-- `http://${LLM_PROXY_HOST}:${LLM_PROXY_PORT}/v1` as the route upstream.
-- `AIEVOBOX_GATEWAY_PORT` as the listen port.
-
-Set `AIEVOBOX_GATEWAY_AUTOSTART=0` only when you have started an external
-Gateway yourself with the same storage backend and route key.
+## Current Integration Status
 
 - `buffer_server.py` maps `AIEVOBOX_AGENT_CONFIG` to `launcher.py --agent-config`.
 - If `AIEVOBOX_AGENT_CONFIG` is unset, it maps `AIEVOBOX_AGENT_ROOT` to `--agent-root`.
