@@ -488,7 +488,10 @@ class NestedDocker:
         return self._wait_ready(spec)
 
     def _wait_ready(self, spec: RunSpec) -> str:
-        deadline = time.monotonic() + 120
+        # Sandbox instances start dockerd while hundreds of siblings do the
+        # same on shared nodes; 120s is not enough under that load.
+        timeout_s = 300 if self.mode == "sandbox" else 120
+        deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             if self.process is not None and self.process.poll() is not None:
                 raise RuntimeError(
