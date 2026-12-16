@@ -411,3 +411,53 @@ task 自身 `task.toml` 声明：
 Harbor 只按 task 定义创建环境、Agent 与 verifier 并产出 reward；它不从 dataset 推导
 task、不猜错误镜像名、也不补全缺失归档——这些在进入 `harbor run` 前已由 runner 和
 bundle loader 处理完毕。
+
+## 11. 一个 job 混跑多个 S3 交付
+
+`environments` 可以写多条 `env_name: harbor`，`dataset`、`bundle_source.profile`、`harbor_template`
+都按条目生效。交付的 `bin/`、`shared-images/` 不同时，在 `env_params.bundle_volumes` 里给出 AFS
+subPath，launcher 会覆盖 start config 的两个只读卷；不写则用 start config 的默认值。它只对
+`bundle_source.type: s3` 的 harbor 条目生效，写在别处会在创建 Sandbox 前报错。
+
+```yaml
+environments:
+  - env_name: harbor
+    dataset: ./datasets/a.jsonl
+    env_params:
+      bundle_source: {type: s3, profile: delivery-a}
+      bundle_root: /work/safactory/harbor-bundle
+      image_load_mode: task
+      bundle_volumes: {bin: harbor_delivery/a/bin, shared_images: harbor_delivery/a/shared-images}
+      harbor_template: /opt/safactory-harbor/templates/harbor_claudecode_job.s3.sandbox.yaml
+  # 交付 B 同理，换 dataset、profile、bundle_volumes（必要时换模板）。
+```
+
+所有条目共用一个 `env_image`；`command_timeout_s`、`lifecycle_minutes` 取各条目的最大值；用到的
+模板都要在 start config 的 `embedded_files` 里投递。`group_id` 包含展开后的配置序号，不同数据集里
+相同 `task_idx` 的任务不会在 `--stop-after-success-score` 下互相提前结束。完整示例：
+[example/harbor_mixed_datasets_config.s3.sandbox.yaml](example/harbor_mixed_datasets_config.s3.sandbox.yaml)，
+start config 用 [example/harbor_claudecode_start.s3.sandbox.yaml](example/harbor_claudecode_start.s3.sandbox.yaml)。
+
+## 12. 一个 job 混跑多个 agent harness
+
+每块写自己的 `env_params.harbor_template` 即可，agent 由模板的 `agents[0].name` 决定。两个前提：
+
+1. `<bundle_root>/bin` 只有一个挂载点，所用 harness 的二进制都要放在里面，且版本与各自模板的
+   `agents[0].kwargs.version` 一致，否则 Harbor 会联网安装 CLI，Sandbox 无公网时失败。
+2. 各 harness 请求里的 `model` 必须等于 `--llm-model`（这几份模板里即 `agents[0].model_name`），
+   否则收尾不会把该 episode 标为 `is_session_completed`，RL 取数会漏掉它。即同一模型、不同 harness。
+
+start config 用 `example/harbor_claudecode_start.s3.sandbox.yaml`，在 `sandbox.embedded_files` 里补上：
+
+```yaml
+    - source: ./templates/harbor_codex_job.s3.sandbox.yaml
+      target: /opt/safactory-harbor/templates/harbor_codex_job.s3.sandbox.yaml
+    - source: ./templates/harbor_opencode_job.s3.sandbox.yaml
+      target: /opt/safactory-harbor/templates/harbor_opencode_job.s3.sandbox.yaml
+    - source: ./templates/codex/models.json
+      target: /opt/safactory-harbor/codex-config/models.json
+```
+
+每块再写 `harness: <agents[0].name>`，该值会写进云存储轨迹行的 `harness` 列（SQLite 不落这一列），
+可用 `WHERE harness = 'codex'` 区分；不写为 NULL。`tags` 和 SDK 统计看板仍按 `job_id` 计算。
+完整示例：[example/harbor_mixed_agents_config.s3.sandbox.yaml](example/harbor_mixed_agents_config.s3.sandbox.yaml)。

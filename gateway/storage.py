@@ -96,9 +96,11 @@ class GatewayStorage:
                 params = _json_loads(row.get("env_params"))
                 if not isinstance(params, dict):
                     params = {}
+                internal = params.get(SAFACTORY_INTERNAL_ENV_KEY)
+                if not isinstance(internal, dict):
+                    internal = {}
                 sub_job_id = job_id
                 if self.cfg.storage_type == "cloud":
-                    internal = params.get(SAFACTORY_INTERNAL_ENV_KEY) or {}
                     sub_job_id = internal.get("sub_job_id", job_id)
                     if sub_job_id not in (row.get("sub_job_ids") or [job_id]):
                         raise ValueError(f"Invalid sub_job_id for job={job_id} session={binding.session_id}")
@@ -106,6 +108,7 @@ class GatewayStorage:
                 binding.env_name = row.get("env_name")
                 binding.group_id = row.get("group_id")
                 binding.dataset = params.get("dataset")
+                binding.harness = internal.get("harness")
                 binding.environment_checked = True
         except Exception:
             # A failed cloud lookup cannot safely fall back to the parent job.

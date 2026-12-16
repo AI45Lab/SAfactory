@@ -150,6 +150,7 @@ class RewardCommitter:
                     "env_name": str(reference.get("env_name") or "gateway"),
                     "llm_model": str(reference.get("llm_model") or ""),
                     "group_id": str(reference.get("group_id") or ""),
+                    "harness": reference.get("harness"),
                     "job_id": str(reference.get("job_id") or self.data_manager.job_id or ""),
                     "messages": [],
                     "request": None,
@@ -206,7 +207,7 @@ class RewardCommitter:
             "meta_json",
         ]
         if self.storage_type == "cloud":
-            columns.extend(["dataset_type", "sub_job_id"])
+            columns.extend(["dataset_type", "sub_job_id", "harness"])
         target_step_id: int | None = None
         if use_gateway_target:
             try:
