@@ -6,6 +6,7 @@ import signal
 from collections.abc import Sequence
 
 from args import parse_simulation_args
+from core.runtime_limits import raise_nofile_soft_limit
 from log_setup import setup_launcher_logging
 from manager.simulation_config import load_simulation_run_config
 from manager.simulation_flow import SimulationFlow
@@ -26,6 +27,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
 
     log.debug("main log file: %s", log_session.main_log_path)
     log.debug("log run directory: %s", log_session.run_dir)
+    raise_nofile_soft_limit(log)
 
     cfg = load_simulation_run_config(args)
     log.info("JOB INITIALIZED | job_id=\033[1;96m%s\033[0m", cfg.job_id)
