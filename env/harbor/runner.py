@@ -28,6 +28,20 @@ HARBOR_BIN = "/opt/harbor-env/bin/harbor"
 TEMPLATE_ENV = "SAFACTORY_HARBOR_TEMPLATE"
 TEMPLATE_SUBDIR = "templates"
 DEFAULT_TEMPLATE_NAME = "harbor_template.yaml"
+# Where the agent binary comes from: a bind mount declared in the job template
+# (default), or the task main image itself. In image mode the rendered template
+# drops the agent binary mounts and asks Harbor to skip installing.
+AGENT_SOURCE_MOUNT = "mount"
+AGENT_SOURCE_IMAGE = "image"
+AGENT_SOURCES = (AGENT_SOURCE_MOUNT, AGENT_SOURCE_IMAGE)
+DEFAULT_AGENT_SOURCE = AGENT_SOURCE_MOUNT
+# Executable basename Harbor adapters invoke by name on PATH. Used to pick the
+# agent binary mount out of environment.mounts; directory mounts are kept.
+AGENT_EXECUTABLES = {
+    "claude-code": "claude",
+    "codex": "codex",
+    "opencode": "opencode",
+}
 # env_params keys that used to become `harbor run` flags. They now belong to
 # the job template; keeping them accepted would silently configure nothing.
 RETIRED_AGENT_PARAMS = frozenset(
@@ -364,6 +378,7 @@ class RunSpec:
     shared_images_subdir: str = DEFAULT_SHARED_SUBDIR
     image_load_mode: str = DEFAULT_IMAGE_LOAD_MODE
     harbor_bin_on_pythonpath: bool = False
+    agent_source: str = DEFAULT_AGENT_SOURCE
 
     @property
     def task_id(self) -> str:
@@ -625,6 +640,11 @@ def resolve_run_spec(request: dict[str, Any]) -> RunSpec:
         raise ValueError(
             "image_load_mode must be one of: " + ", ".join(sorted(IMAGE_LOAD_MODES))
         )
+    agent_source = _clean_text(
+        params.get("agent_source", DEFAULT_AGENT_SOURCE), "agent_source"
+    )
+    if agent_source not in AGENT_SOURCES:
+        raise ValueError("agent_source must be one of: " + ", ".join(AGENT_SOURCES))
     task_record = resolve_task_record(
         task_id, bundle_root, profile_subdir, IMAGE_LOAD_MODES[image_load_mode]
     )
@@ -678,6 +698,7 @@ def resolve_run_spec(request: dict[str, Any]) -> RunSpec:
         shared_images_subdir=shared_images_subdir,
         image_load_mode=image_load_mode,
         harbor_bin_on_pythonpath=harbor_bin_on_pythonpath,
+        agent_source=agent_source,
     )
 
 
@@ -705,6 +726,52 @@ def resolve_template_path(value: Any) -> Path:
             return candidate
     tried = ", ".join(str(item) for item in candidates)
     raise RuntimeError(f"Harbor job template not found; tried {tried}")
+
+
+def _apply_image_agent_source(text: str) -> str:
+    """Adapt a rendered template for an agent baked into the task main image.
+
+    Drops agent binary bind mounts (directory mounts such as the Codex config
+    dir stay), sets ``kwargs.skip_install`` and removes the OpenCode provided
+    binary kwargs that cannot be combined with it.
+    """
+    import yaml
+    from pathlib import PurePosixPath
+
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as error:
+        raise RuntimeError(f"invalid YAML in rendered config: {error}") from error
+    if not isinstance(data, dict):
+        raise RuntimeError("rendered Harbor config is not a mapping")
+    agents = data.get("agents")
+    if not isinstance(agents, list) or not agents or not isinstance(agents[0], dict):
+        raise RuntimeError("rendered Harbor config must declare one agent")
+    agent = agents[0]
+    name = _optional_text(agent.get("name"))
+    if name is None:
+        raise RuntimeError("rendered Harbor config must set agents[0].name")
+    executable = AGENT_EXECUTABLES.get(name, name)
+
+    environment = data.get("environment")
+    if isinstance(environment, dict) and isinstance(environment.get("mounts"), list):
+        kept = []
+        for mount in environment["mounts"]:
+            if isinstance(mount, dict) and mount.get("type", "bind") == "bind":
+                target = mount.get("target") or mount.get("source") or ""
+                if PurePosixPath(str(target)).name == executable:
+                    continue
+            kept.append(mount)
+        environment["mounts"] = kept
+
+    kwargs = agent.get("kwargs")
+    if not isinstance(kwargs, dict):
+        kwargs = {}
+        agent["kwargs"] = kwargs
+    kwargs["skip_install"] = True
+    kwargs.pop("container_binary_path", None)
+    kwargs.pop("binary_path", None)
+    return yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
 
 
 def render_job_template(spec: RunSpec) -> Path:
@@ -736,6 +803,8 @@ def render_job_template(spec: RunSpec) -> Path:
             raise RuntimeError(
                 f"template {spec.template_path} does not use {{{{{required}}}}}"
             )
+    if spec.agent_source == AGENT_SOURCE_IMAGE:
+        text = _apply_image_agent_source(text)
     config_path = spec.harbor_config_path
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text(text, encoding="utf-8")
@@ -1701,6 +1770,7 @@ def _preparation_metrics(spec: RunSpec) -> dict[str, Any]:
         "bundle_root": str(spec.bundle_root),
         "task_path": str(spec.task_path),
         "image_load_mode": spec.image_load_mode,
+        "agent_source": spec.agent_source,
         "image_load_log_path": str(spec.image_load_log_path),
         "preparation_receipt_path": str(spec.preparation_path),
     }
