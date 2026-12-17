@@ -6,6 +6,10 @@ default soft ``RLIMIT_NOFILE`` of 1024 is exhausted and every new socket or
 table read fails with ``[Errno 24] Too many open files``. A process may raise
 its own soft limit up to the hard limit without privileges, so it is done here
 instead of relying on each launch script to run ``ulimit`` first.
+
+The target is capped at ``MAX_SOFT_LIMIT``: raising it all the way to an
+unlimited hard limit (often 1048576) would hide fd leaks until the process
+exhausts the host-wide fd table instead of failing early at the limit.
 """
 from __future__ import annotations
 
@@ -21,6 +25,8 @@ except ImportError:  # pragma: no cover - non-POSIX platforms
 # Upper bound used when the hard limit is unlimited: Linux rejects an infinite
 # soft NOFILE, and 1048576 is the default fs.nr_open.
 UNLIMITED_HARD_TARGET = 1048576
+# Cap on the soft limit we raise to, even when the hard limit is higher.
+MAX_SOFT_LIMIT = 65536
 # Below this soft limit a pool of several hundred sessions is likely to run out.
 LOW_SOFT_LIMIT_WARNING = 65536
 
@@ -42,7 +48,8 @@ def _open_fd_count() -> int | None:
 
 
 def raise_nofile_soft_limit(logger: logging.Logger | None = None) -> NofileLimits | None:
-    """Raise the soft ``RLIMIT_NOFILE`` to the hard limit and log the result.
+    """Raise the soft ``RLIMIT_NOFILE`` toward the hard limit, capped at
+    ``MAX_SOFT_LIMIT``, and log the result.
 
     Never raises: a failure is logged as a warning and the process continues
     with its current limit. Returns ``None`` where ``resource`` is unavailable.
@@ -53,7 +60,8 @@ def raise_nofile_soft_limit(logger: logging.Logger | None = None) -> NofileLimit
         return None
 
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    target = UNLIMITED_HARD_TARGET if hard == resource.RLIM_INFINITY else hard
+    hard_target = UNLIMITED_HARD_TARGET if hard == resource.RLIM_INFINITY else hard
+    target = min(hard_target, MAX_SOFT_LIMIT)
     error: str | None = None
     if soft == resource.RLIM_INFINITY or soft >= target:
         soft_after = soft
