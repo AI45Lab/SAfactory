@@ -150,13 +150,23 @@ Gateway 连接：模板的 `agents[].env` 里 `ANTHROPIC_BASE_URL` 由 `{{gatewa
 task main 镜像本身已带 agent 时，在 `env_params` 中设 `agent_source: image`，
 其余模板和 bundle 都不需要改。runner 在替换占位符之后读取渲染结果并改写：
 
-- 删除 `environment.mounts` 中 agent 二进制的 bind 文件挂载（按 `target` 的
-  basename 匹配 `claude` / `codex` / `opencode`，未知 agent 回退到 `agents[0].name`）；
-  目录挂载（如 `/opt/safactory-codex-config`）保留。
+- 删除 `environment.mounts` 中 agent 二进制的 bind 文件挂载（`target` 的 basename 为
+  `claude` / `codex` / `opencode`，未知 agent 回退到 `agents[0].name`，且 `source` 是
+  文件；`source` 在 runner 宿主上不可见时按标准二进制路径 `/usr/local/bin/<exe>`、
+  `/opt/<exe>/<exe>` 判断）；目录挂载（如 `/opt/safactory-codex-config`、
+  `/root/.config/opencode`）保留。
 - 设置 `agents[0].kwargs.skip_install: true`，并移除 OpenCode 的
   `container_binary_path` / `binary_path`。`kwargs.version` 原样保留，Harbor 在
   `skip_install` 下只检测并告警版本，不安装。
 - mount 模式（默认）渲染结果与改动前逐字节一致，不经过 YAML 读写。
+
+OpenCode 注意事项：Harbor 的 OpenCode adapter 只在设置了 `container_binary_path` /
+`binary_path` 时注入 `OPENCODE_DISABLE_AUTOUPDATE=1`、
+`OPENCODE_DISABLE_LSP_DOWNLOAD=1`、`OPENCODE_DISABLE_MODELS_FETCH=1`
+（`opencode.py` 的 `_opencode_env()`）。镜像模式移除了这两个参数，因此这三个变量
+需要由 job 模板自己写进 `agents[0].env`，否则离线运行时 opencode 会尝试自动更新、
+拉取模型列表和下载 LSP。`templates/harbor_config.opencode-offline.yaml` 和
+`templates/harbor_opencode_job.s3.sandbox.yaml` 已配置。
 
 前提（由交付方保证）：
 

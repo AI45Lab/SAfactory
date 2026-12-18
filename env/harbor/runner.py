@@ -42,6 +42,14 @@ AGENT_EXECUTABLES = {
     "codex": "codex",
     "opencode": "opencode",
 }
+# Standard mount targets for an agent binary, used when the mount source is not
+# visible from the runner host. Directory mounts such as ~/.config/opencode
+# share the executable basename and are told apart by their source being a
+# directory.
+AGENT_BINARY_TARGETS = {
+    executable: (f"/usr/local/bin/{executable}", f"/opt/{executable}/{executable}")
+    for executable in AGENT_EXECUTABLES.values()
+}
 # env_params keys that used to become `harbor run` flags. They now belong to
 # the job template; keeping them accepted would silently configure nothing.
 RETIRED_AGENT_PARAMS = frozenset(
@@ -728,12 +736,38 @@ def resolve_template_path(value: Any) -> Path:
     raise RuntimeError(f"Harbor job template not found; tried {tried}")
 
 
+def _is_agent_binary_mount(mount: dict, executable: str) -> bool:
+    """Tell an agent binary file mount from a directory mount of the same name.
+
+    Templates mount the agent binary at a file target whose basename equals the
+    executable (``/usr/local/bin/claude``, ``/opt/opencode/opencode``) and may
+    also mount directories with that basename (``~/.config/opencode``). When
+    the mount source is visible it decides: a file is the binary, a directory
+    is not. An invisible source falls back to the standard binary targets.
+    """
+    if mount.get("type", "bind") != "bind":
+        return False
+    from pathlib import PurePosixPath
+
+    target = str(mount.get("target") or mount.get("source") or "")
+    if PurePosixPath(target).name != executable:
+        return False
+    source = mount.get("source")
+    if source:
+        source_path = Path(str(source))
+        if source_path.is_dir():
+            return False
+        if source_path.is_file():
+            return True
+    return target in AGENT_BINARY_TARGETS.get(executable, ())
+
+
 def _apply_image_agent_source(text: str) -> str:
     """Adapt a rendered template for an agent baked into the task main image.
 
     Drops agent binary bind mounts (directory mounts such as the Codex config
-    dir stay), sets ``kwargs.skip_install`` and removes the OpenCode provided
-    binary kwargs that cannot be combined with it.
+    dir or ``~/.config/opencode`` stay), sets ``kwargs.skip_install`` and
+    removes the OpenCode provided binary kwargs that cannot be combined with it.
     """
     import yaml
     from pathlib import PurePosixPath
@@ -757,10 +791,8 @@ def _apply_image_agent_source(text: str) -> str:
     if isinstance(environment, dict) and isinstance(environment.get("mounts"), list):
         kept = []
         for mount in environment["mounts"]:
-            if isinstance(mount, dict) and mount.get("type", "bind") == "bind":
-                target = mount.get("target") or mount.get("source") or ""
-                if PurePosixPath(str(target)).name == executable:
-                    continue
+            if isinstance(mount, dict) and _is_agent_binary_mount(mount, executable):
+                continue
             kept.append(mount)
         environment["mounts"] = kept
 
