@@ -88,6 +88,7 @@ flatten 都由脚本处理）。runner 只把它们接到本 episode 的 dockerd
 | `runtime_env` | 透传给 Harbor 进程的公开环境变量；禁止覆盖模型凭据、`PATH`/`HOME`/`BASH_ENV`/`ENV`，以及 `DOCKER_`/`SAFACTORY_`/`LD_`/`PYTHON` 前缀；`HARBOR_*` 允许 |
 | `harbor_template` | Harbor job 模板的绝对路径；缺省时按 `SAFACTORY_HARBOR_TEMPLATE` → `runner.py` 同级 `templates/harbor_template.yaml` → `/opt/safactory-harbor/templates/harbor_template.yaml` 查找 |
 | `use_opencode_offline` | 为真且未设置 `harbor_template` 时，使用 `runner.py` 同级的 `templates/harbor_config.opencode-offline.yaml`，见 [OPENCODE_OFFLINE.md](OPENCODE_OFFLINE.md) |
+| `agent_source` | `mount`（默认）或 `image`。`image` 表示 task main 镜像自带 agent：渲染时删除 agent 二进制文件挂载、注入 `kwargs.skip_install: true` 并移除 OpenCode 的 `container_binary_path` / `binary_path`；模板其余内容不变。见 §5.1 |
 | `reward_key` | verifier reward 字段名，默认 `reward` |
 | `timeout_s` | runner 等待 `harbor run` 的时限，默认 900，必须为正 |
 
@@ -143,6 +144,37 @@ Gateway 连接：模板的 `agents[].env` 里 `ANTHROPIC_BASE_URL` 由 `{{gatewa
 同名模型凭据会先被清除。Gateway URL 依次取
 `SAFACTORY_GATEWAY_SESSION_URL_CONTAINER`、`SAFACTORY_GATEWAY_SESSION_URL`，再回退到
 `gateway_base_url/session_id`。
+
+### 5.1 镜像内置 agent（`agent_source: image`）
+
+task main 镜像本身已带 agent 时，在 `env_params` 中设 `agent_source: image`，
+其余模板和 bundle 都不需要改。runner 在替换占位符之后读取渲染结果并改写：
+
+- 删除 `environment.mounts` 中 agent 二进制的 bind 文件挂载（`target` 的 basename 为
+  `claude` / `codex` / `opencode`，未知 agent 回退到 `agents[0].name`，且 `source` 是
+  文件；`source` 在 runner 宿主上不可见时按标准二进制路径 `/usr/local/bin/<exe>`、
+  `/opt/<exe>/<exe>` 判断）；目录挂载（如 `/opt/safactory-codex-config`、
+  `/root/.config/opencode`）保留。
+- 设置 `agents[0].kwargs.skip_install: true`，并移除 OpenCode 的
+  `container_binary_path` / `binary_path`。`kwargs.version` 原样保留，Harbor 在
+  `skip_install` 下只检测并告警版本，不安装。
+- mount 模式（默认）渲染结果与改动前逐字节一致，不经过 YAML 读写。
+
+OpenCode 注意事项：Harbor 的 OpenCode adapter 只在设置了 `container_binary_path` /
+`binary_path` 时注入 `OPENCODE_DISABLE_AUTOUPDATE=1`、
+`OPENCODE_DISABLE_LSP_DOWNLOAD=1`、`OPENCODE_DISABLE_MODELS_FETCH=1`
+（`opencode.py` 的 `_opencode_env()`）。镜像模式移除了这两个参数，因此这三个变量
+需要由 job 模板自己写进 `agents[0].env`，否则离线运行时 opencode 会尝试自动更新、
+拉取模型列表和下载 LSP。`templates/harbor_config.opencode-offline.yaml` 和
+`templates/harbor_opencode_job.s3.sandbox.yaml` 已配置。
+
+前提（由交付方保证）：
+
+- task 的 `task.toml` / compose 指向的 main 镜像本身包含 agent；
+- `claude` / `codex` / `opencode` 在容器默认 PATH 上（claude-code 运行前只把
+  `$HOME/.local/bin` 前置）；
+- 镜像提供 agent 运行所需依赖（bash、coreutils 等），因为 `skip_install` 也跳过
+  `install()` 里的系统依赖安装。
 
 ## 6. Codex 配置目录
 
