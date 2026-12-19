@@ -6,6 +6,7 @@ import inspect
 import logging
 import random
 import re
+import shlex
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
@@ -29,6 +30,9 @@ _INVALID_NAME_CHARS = re.compile(r"[^a-z0-9-]+")
 _MAX_RJOB_NAME_LEN = 49
 _MAX_RJOB_AGENT_NAME_LEN = 12
 _MAX_RJOB_MODEL_NAME_LEN = 16
+# Linux MAX_ARG_STRLEN is 128 KiB (including NUL); chunk below it.
+_MAX_SINGLE_ARG_BYTES = 120_000
+_ARG_CHUNK_BYTES = 64 * 1024
 
 
 class RJobClusterBackend(ClusterBackend):
@@ -120,6 +124,7 @@ class RJobClusterBackend(ClusterBackend):
         request: SimulationStartRequest,
         rjob_name: str,
         env: Dict[str, str],
+        command_prefix: str | None = None,
     ) -> Any:
         symbols = self.symbols()
         resources_cfg = dict(cfg.get("resources") or cfg.get("default_resources") or {})
@@ -128,12 +133,12 @@ class RJobClusterBackend(ClusterBackend):
         resources = self._build_resources(symbols, resources_cfg)
         requests = self._build_resources(symbols, requests_cfg) if requests_cfg else None
         image_pull_policy = self._coerce_enum(symbols.get("ImagePullPolicy"), cfg.get("image_pull_policy"))
-        run_command = self._command_with_embedded_files(cfg, lease.run_command)
+        run_command = self._command_with_embedded_files(cfg, lease.run_command, command_prefix)
 
         container_kwargs: Dict[str, Any] = {
             "name": str(cfg.get("container_name") or "main"),
             "image": lease.image,
-            "command": ["sh", "-lc", run_command],
+            "command": self._container_command(run_command),
             "environments": env,
         }
         if lease.workdir:
@@ -677,34 +682,69 @@ class RJobClusterBackend(ClusterBackend):
         return _make(affinity_cls, **normalized)
 
     @staticmethod
-    def _command_with_embedded_files(cfg: Dict[str, Any], run_command: str) -> str:
+    def _container_command(script: str) -> List[str]:
+        """Build the container argv for `sh -lc`, chunking oversized scripts.
+
+        Linux limits a single argv string to 128 KiB (MAX_ARG_STRLEN). Embedded
+        runner/input files can push the serialized script past that limit and
+        exec fails immediately with E2BIG. Split the script into separate argv
+        entries and reassemble them inside a small shell bootstrap.
+        """
+        if len(script.encode("utf-8")) < _MAX_SINGLE_ARG_BYTES:
+            return ["sh", "-lc", script]
+        chunks: List[str] = []
+        current: List[str] = []
+        size = 0
+        for char in script:
+            width = len(char.encode("utf-8"))
+            if size + width > _ARG_CHUNK_BYTES and current:
+                chunks.append("".join(current))
+                current = []
+                size = 0
+            current.append(char)
+            size += width
+        if current:
+            chunks.append("".join(current))
+        bootstrap = 'code=""; for part in "$@"; do code="$code$part"; done; eval "$code"'
+        return ["sh", "-lc", bootstrap, "sh", *chunks]
+
+    @staticmethod
+    def _command_with_embedded_files(
+        cfg: Dict[str, Any], run_command: str, command_prefix: str | None = None,
+    ) -> str:
         files = [
             item for item in (cfg.get("embedded_files") or [])
             if isinstance(item, dict) and str(item.get("source") or "").strip() and str(item.get("target") or "").strip()
         ]
-        if not files:
+        if not files and not command_prefix:
             return run_command
 
-        writes = []
-        for item in files:
-            source = Path(str(item.get("source") or "")).expanduser()
-            target = str(item.get("target") or "").strip()
-            if not source.is_file():
-                raise RuntimeError(f"RJob embedded file source does not exist: {source}")
-            writes.append((target, base64.b64encode(source.read_bytes()).decode("ascii")))
+        lines = ["set -eu"] if files else []
+        if files:
+            writes = []
+            for item in files:
+                source = Path(str(item.get("source") or "")).expanduser()
+                target = str(item.get("target") or "").strip()
+                if not source.is_file():
+                    raise RuntimeError(f"RJob embedded file source does not exist: {source}")
+                writes.append((target, base64.b64encode(source.read_bytes()).decode("ascii")))
 
-        python_bin = str(cfg.get("embed_python_bin") or cfg.get("python_bin") or "python").strip() or "python"
-        lines = [
-            "set -eu",
-            f"{python_bin} - <<'PY'",
-            "import base64",
-            "from pathlib import Path",
-        ]
-        for target, content in writes:
-            lines.append(f"_p = Path({target!r})")
-            lines.append("_p.parent.mkdir(parents=True, exist_ok=True)")
-            lines.append(f"_p.write_bytes(base64.b64decode({content!r}))")
-        lines.extend(["PY", f"exec {run_command}"])
+            python_bin = str(cfg.get("embed_python_bin") or cfg.get("python_bin") or "python").strip() or "python"
+            lines.extend([
+                f"{python_bin} - <<'PY'",
+                "import base64",
+                "from pathlib import Path",
+            ])
+            for target, content in writes:
+                lines.append(f"_p = Path({target!r})")
+                lines.append("_p.parent.mkdir(parents=True, exist_ok=True)")
+                lines.append(f"_p.write_bytes(base64.b64decode({content!r}))")
+            lines.append("PY")
+
+        if command_prefix:
+            lines.append(f"/bin/sh -c {shlex.quote(command_prefix)} && exec {run_command}")
+        else:
+            lines.append(f"exec {run_command}")
         return "\n".join(lines)
 
     @staticmethod

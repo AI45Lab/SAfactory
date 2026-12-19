@@ -1,0 +1,68 @@
+# Harbor start config 标准模板 -- RJob 模式，任务数据来自 S3
+# RJob 连接与 S3 profile 在 --rjob-config 的全局配置里（input_storage 必须写在顶层）；
+# 本文件的 rjob 段不能写 input_storage（launcher 会拒绝）。
+# 任务载荷由容器启动时的 prelude（input_bundle.py）从 S3 下载到 <bundle_root>；
+# 下载计划写在 /app/results/<job_id>/<session_id>/input-plan.json，由 launcher 经结果目录投递，
+# 下载回执 input-receipt.json 也写回同一目录。
+agent_name: harbor
+
+container:
+  workdir: /work
+  runner_entrypoint:
+    # runner.py 由 runner_entrypoint 自动注入，不需要写进 embedded_files。
+    source: ./runner.py
+    target: /tmp/safactory-harbor/runner.py
+    command: "/opt/harbor-env/bin/python /tmp/safactory-harbor/runner.py"
+  # Harbor 的 reward 从结果文件读取，不能用 exit_code。
+  result_mode: json
+  env:
+    HARBOR_TELEMETRY: "0"
+    PYTHONDONTWRITEBYTECODE: "1"
+    PYTHONUNBUFFERED: "1"
+    DOCKER_SOCKET: /tmp/safactory-harbor/docker.sock
+    NO_PROXY: 127.0.0.1,localhost,10.0.0.0/8,100.96.0.0/12,172.16.0.0/12,192.168.0.0/16,.pjlab.org.cn,.pjlab.local,.pjh-service.org.cn
+    no_proxy: 127.0.0.1,localhost,10.0.0.0/8,100.96.0.0/12,172.16.0.0/12,192.168.0.0/16,.pjlab.org.cn,.pjlab.local,.pjh-service.org.cn
+    # 不在这里写 PYTHONPATH 和 SAFACTORY_HARBOR_TEMPLATE：
+    # 前者由 env_params.harbor_bin_on_pythonpath 处理，后者由 env_params.harbor_template 指定。
+
+rjob:
+  charged_group: evobox_gpu
+  private_machine: Group
+  name_prefix: harbor-s3
+
+  image_pull_policy: Always
+  no_packaging: true
+  privileged: true
+  cleanup_on_finish: true
+  cleanup_on_failure: true
+  keep_failed_jobs: false
+  poll_interval_s: 5
+  termination_grace_period_seconds: 120
+
+  resources:
+    cpu: 8
+    gpu: 0
+    memory_in_mb: 32768
+    custom_resources:
+      - brainpp.cn/fuse=1
+
+  # 可选：按下载计划里的 bytes 估算 Worker 本地磁盘峰值，超过时在提交前拒绝。
+  # local_storage_in_mb: 204800
+
+  embedded_files:
+    # S3 输入下载脚本，prelude 固定调用 /opt/safactory-harbor/input_bundle.py。
+    - source: ./input_bundle.py
+      target: /opt/safactory-harbor/input_bundle.py
+    # Harbor job 模板。target 与 env_params.harbor_template 一致。
+    - source: ./templates/harbor_template.s3.rjob.yaml
+      target: /opt/safactory-harbor/templates/harbor_template.s3.rjob.yaml
+
+  # 三处挂载：
+  #   results       ← launcher 写 input-plan.json、回收 input-receipt.json 的目录，容器内固定在 /app/results；
+  #   bin           ← 同批次共享的镜像加载脚本与 agent binary；
+  #   shared-images ← 同批次共享的镜像归档目录。
+  # 源路径按实际项目目录修改；任务载荷不在这里挂，由 prelude 从 S3 下载到 <bundle_root>/<task_id>/。
+  mount_config:
+    - "gpfs://gpfs1/<project>/harbor/results:/app/results"
+    - "gpfs://gpfs1/<project>/harbor/shared/bin:/work/safactory/harbor-bundle/bin"
+    - "gpfs://gpfs1/<project>/harbor/shared/shared-images:/work/safactory/harbor-bundle/shared-images"

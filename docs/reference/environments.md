@@ -140,6 +140,8 @@ Files:
 - `env/harbor/rule_evaluator.py`
 - `env/harbor/example/harbor_config.rjob.yaml`
 - `env/harbor/example/harbor_start.rjob.yaml`
+- `env/harbor/example/harbor_config.s3.rjob.example.yaml`
+- `env/harbor/example/harbor_start.s3.rjob.example.yaml`
 - `env/harbor/tasks/oracle-smoke/`
 
 Each dataset row maps to one Harbor trial. `oracle` is only the smoke-test
