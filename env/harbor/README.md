@@ -37,6 +37,7 @@ runner 按 `dataset.task_id` 在 `bundle_root` 下按约定定位 task 目录，
 | `*_config.rjob.yaml` | dataset、bundle、`harbor_template` 和 runner 参数（`env_params`） |
 | `*_start.rjob.yaml` | RJob 资源、挂载、容器环境、runner 注入和模板投递（`embedded_files`） |
 | `*_config.sandbox.yaml` / `*_start.sandbox.yaml` | Sandbox 模式下的对应配置：前者同 `*_config.rjob.yaml`，后者声明 `SAFACTORY_DOCKER_MODE: "sandbox"`、Sandbox 资源和模板投递（`sandbox.embedded_files`） |
+| `harbor_config.s3.rjob.example.yaml` / `harbor_start.s3.rjob.example.yaml` | RJob 模式 + S3 任务数据：`env_params` 增加 `bundle_source`，`rjob.embedded_files` 增加 `input_bundle.py`，`rjob.mount_config` 挂载结果目录、`bin/` 和 `shared-images/`；S3 profile 在 `--rjob-config` 顶层 `input_storage` |
 
 ## 3. 自描述 bundle 与任务定位
 
