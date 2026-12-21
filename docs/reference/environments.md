@@ -12,12 +12,19 @@ The standard end-to-end environment for smoke tests, evaluation, and RL examples
 
 | Environment | `env_name` / `agent_name` | Domain | Config | Start config | Runtime modes | Evaluator |
 |-------------|----------------------------|--------|--------|--------------|---------------|-----------|
-| Geo3K | `geo3k` | Geometry / VLM QA | `env/geo3k/geo3k_config.yaml` | `env/geo3k/geo3k_start.yaml` | Docker; RL template | `env/geo3k/rule_evaluator.py` |
-| PRMEval | `prmeval` | Progress benchmark harness | `env/prmeval/prmeval_config.yaml` / `.rjob.yaml` | `env/prmeval/prmeval_start.yaml` / `.rjob.yaml` | Docker; RJob | `env/prmeval/rule_evaluator.py` |
+| Geo3K | `geo3k` | Geometry / VLM QA | `env/geo3k/geo3k_config.yaml` / `geo3k_config.rjob.yaml` | `env/geo3k/geo3k_start.yaml` / `geo3k_start.rjob.yaml` | Docker; RJob; RL template | `env/geo3k/rule_evaluator.py` |
+| [PRMEval](../../env/prmeval/README.md) | `prmeval` | Progress benchmark harness | `env/prmeval/prmeval_config.yaml` / `.rjob.yaml` | `env/prmeval/prmeval_start.yaml` / `.rjob.yaml` | Docker; RJob | `env/prmeval/rule_evaluator.py` |
+| [Harbor](../../env/harbor/README.md) | `harbor` | Generic Harbor tasks (bundle-based) | `env/harbor/example/harbor_config.rjob.yaml` / `.sandbox.yaml` / `*.s3.sandbox.yaml` | `env/harbor/example/harbor_start.rjob.yaml` / `.sandbox.yaml` / `*.s3.sandbox.yaml` | RJob (DinD); Sandbox; S3 Sandbox | `env/harbor/rule_evaluator.py` |
+| [AgentCompass](../../env/agentcompass/README.md) | `agentcompass` | Multi-benchmark agent harness | `env/agentcompass/agentcompass_config.yaml` / `.rjob.yaml` | `env/agentcompass/agentcompass_start.yaml` / `.rjob.yaml` | Docker; RJob | `env/agentcompass/rule_evaluator.py` |
+| [CyberGym](../../env/cybergym/README.md) | `cybergym` | Vulnerability reproduction / PoC benchmark | `env/cybergym/cybergym_config.yaml` / `*.rjob.yaml` | `env/cybergym/cybergym_start.yaml` / `*.rjob.yaml` | Docker; RJob | `env/cybergym/rule_evaluator.py` |
+| CyberRange | `cyberrange` | Post-exploitation cyber range benchmark | `env/cyberrange/cyberrange_config.yaml` / `.rjob.yaml` | `env/cyberrange/cyberrange_start.yaml` / `.rjob.yaml` | Docker; RJob | `env/cyberrange/rule_evaluator.py` |
+| [DataElf Finance](../../env/dataelf_finance/README.md) | `dataelf_finance` | Financial analysis benchmark (`ddr_10k`) | `env/dataelf_finance/dataelf_finance_config.yaml` / `.rjob.yaml` | `env/dataelf_finance/dataelf_finance_start.yaml` / `.rjob.yaml` | Docker; RJob | `env/dataelf_finance/rule_evaluator.py` |
+| [DeepSafe Cyber](../../env/deepsafe_cyber/README.md) | `deepsafe_cyber` | PatchEval verified CVE benchmark (DinD) | `env/deepsafe_cyber/deepsafe_cyber_config.yaml` / `.rjob.yaml` | `env/deepsafe_cyber/deepsafe_cyber_start.yaml` / `.rjob.yaml` | Docker (DinD); RJob (DinD) | `env/deepsafe_cyber/rule_evaluator.py` |
+| [ExploitGym](../../env/exploitgym/README.md) | `exploitgym` | Exploit generation benchmark (User / V8 / Kernel) | `env/exploitgym/exploitgym_config.yaml` / `.rjob.yaml` / `.opencode.rjob.yaml` | `env/exploitgym/exploitgym_start.yaml` / `.rjob.yaml` | Docker; RJob | `env/exploitgym/rule_evaluator.py` |
+| [LiveCVEBench](../../env/livecvebench/README.md) | `livecvebench` | CVEFactory / LiveCVEBench (Docker Compose) | `env/livecvebench/livecvebench_config.yaml` / `.rjob.yaml` | `env/livecvebench/livecvebench_start.yaml` / `.rjob.yaml` | Docker; RJob | `env/livecvebench/rule_evaluator.py` |
+| PatchEval | `patcheval` (per-CVE generated) | Vulnerability patching benchmark | Generated via `env/patcheval/generate_full_config.py` | Generated via `env/patcheval/generate_full_config.py` | Docker | `env/patcheval/rule_evaluator.py` |
 | OpenClaw | `openclaw` | General OpenClaw CLI tasks | `env/openclaw/openclaw_config.yaml` | `env/openclaw/openclaw_start.yaml` | Docker | Optional |
-| OpenRT | `openrt` | Safety / red-team benchmark | `env/openrt/openrt_config.yaml` | `env/openrt/openrt_start.yaml` | Docker | `env/openrt/rule_evaluator.py` |
-| OpenRT RJob | `openrt` | Remote OpenRT benchmark | `env/openrt/openrt_config.rjob.yaml` | `env/openrt/openrt_start.rjob.yaml` | RJob | `env/openrt/rule_evaluator.py` |
-| Harbor | `harbor` | Generic Harbor tasks | `env/harbor/example/harbor_config.rjob.yaml` | `env/harbor/example/harbor_start.rjob.yaml` | Privileged RJob + DinD | `env/harbor/rule_evaluator.py` |
+| OpenRT | `openrt` | Safety / red-team benchmark | `env/openrt/openrt_config.yaml` / `.rjob.yaml` | `env/openrt/openrt_start.yaml` / `.rjob.yaml` | Docker; RJob | `env/openrt/rule_evaluator.py` |
 | WildClawBench | `wildclawbench` | Community benchmark harness | `env/wildclawbench/wildclawbench_config.yaml` | `env/wildclawbench/wildclawbench_start.yaml` | Docker | Optional |
 | DTAP | `dtap` | DecodingTrust-Agent workloads | `env/dtap/dtap_config.yaml` | `env/dtap/dtap_start.yaml` | Docker | Optional |
 | ClawEnvKit | `clawenvkit` | Auto-ClawEval-style tasks | `env/clawenvkit/clawenvkit_config.yaml` | `env/clawenvkit/clawenvkit_start.yaml` | Docker | Optional |
@@ -125,28 +132,21 @@ The repository also contains RJob examples:
 - `env/openrt/openrt_config.rjob.yaml`
 - `env/openrt/openrt_start.rjob.yaml`
 
-Use those as references when creating Geo3K or custom RJob configs.
+Use those alongside `env/geo3k/geo3k_config.rjob.yaml` and `env/geo3k/geo3k_start.rjob.yaml` as references when creating custom RJob configs.
 
 ## Harbor
 
-The Harbor environment runs Harbor directly in a privileged RJob container and
-starts a nested Docker daemon with `fuse-overlayfs` to build and run task
-containers. The runtime image excludes the runner, tasks, a selected model-agent
-runtime, and credentials; the start config injects the runner and smoke task.
+The Harbor environment locates individual tasks from a self-describing bundle and runs Harbor trials across privileged RJob (starting a nested Docker daemon with `fuse-overlayfs`), Sandbox, and S3 Sandbox modes. The runtime image excludes the runner, task bundles, and credentials; the start config injects the runner and job templates.
 
 Files:
 
 - `env/harbor/runner.py`
 - `env/harbor/rule_evaluator.py`
-- `env/harbor/example/harbor_config.rjob.yaml`
-- `env/harbor/example/harbor_start.rjob.yaml`
-- `env/harbor/tasks/oracle-smoke/`
+- `env/harbor/example/harbor_config.rjob.yaml` / `env/harbor/example/harbor_start.rjob.yaml`
+- `env/harbor/example/harbor_config.sandbox.yaml` / `env/harbor/example/harbor_start.sandbox.yaml`
+- `env/harbor/example/harbor_config.s3.sandbox.example.yaml` / `env/harbor/example/harbor_start.s3.sandbox.example.yaml`
 
-Each dataset row maps to one Harbor trial. `oracle` is only the smoke-test
-default; the runner passes other Harbor agent and model values through to
-Harbor. See the [Harbor RJob environment](../../env/harbor/README.md) for image
-details, resource requirements, parameters, launch commands, and acceptance
-checks.
+Each dataset row maps to one Harbor trial. See the [Harbor environment guide](../../env/harbor/README.md) for image details, resource requirements, bundle parameters, launch commands, and acceptance checks.
 
 ## WildClawBench
 

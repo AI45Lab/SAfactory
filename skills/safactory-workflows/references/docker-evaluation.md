@@ -58,7 +58,7 @@ Use a small dataset, small sample count, or smoke-test config when available. Av
 
 When Gateway config is needed:
 
-1. Start from `gateway/config.example.yaml`.
+1. Start from `configs/config.gateway.example.yaml`.
 2. Copy to `gateway/config.local.yaml` only if the user does not already have a local config or explicitly wants one.
 3. Keep route values replaceable:
 

@@ -12,11 +12,19 @@ SAfactory v2 将每个环境视为外部 agent runtime。一个 runtime 由以�
 
 | 环境 | `env_name` / `agent_name` | 领域 | Config | Start config | Runtime 模式 | Evaluator |
 |------|----------------------------|------|--------|--------------|--------------|-----------|
-| Geo3K | `geo3k` | 几何 / VLM QA | `env/geo3k/geo3k_config.yaml` | `env/geo3k/geo3k_start.yaml` | Docker；RL 模板 | `env/geo3k/rule_evaluator.py` |
-| PRMEval | `prmeval` | Progress benchmark harness | `env/prmeval/prmeval_config.yaml` / `.rjob.yaml` | `env/prmeval/prmeval_start.yaml` / `.rjob.yaml` | Docker；RJob | `env/prmeval/rule_evaluator.py` |
+| Geo3K | `geo3k` | 几何 / VLM QA | `env/geo3k/geo3k_config.yaml` / `geo3k_config.rjob.yaml` | `env/geo3k/geo3k_start.yaml` / `geo3k_start.rjob.yaml` | Docker；RJob；RL 模板 | `env/geo3k/rule_evaluator.py` |
+| [PRMEval](../../env/prmeval/README.md) | `prmeval` | Progress benchmark harness | `env/prmeval/prmeval_config.yaml` / `.rjob.yaml` | `env/prmeval/prmeval_start.yaml` / `.rjob.yaml` | Docker；RJob | `env/prmeval/rule_evaluator.py` |
+| [Harbor](../../env/harbor/README.md) | `harbor` | 通用 Harbor 任务（bundle 驱动） | `env/harbor/example/harbor_config.rjob.yaml` / `.sandbox.yaml` / `*.s3.sandbox.yaml` | `env/harbor/example/harbor_start.rjob.yaml` / `.sandbox.yaml` / `*.s3.sandbox.yaml` | RJob（DinD）；Sandbox；S3 Sandbox | `env/harbor/rule_evaluator.py` |
+| [AgentCompass](../../env/agentcompass/README.md) | `agentcompass` | 多 benchmark 评测 harness | `env/agentcompass/agentcompass_config.yaml` / `.rjob.yaml` | `env/agentcompass/agentcompass_start.yaml` / `.rjob.yaml` | Docker；RJob | `env/agentcompass/rule_evaluator.py` |
+| [CyberGym](../../env/cybergym/README.md) | `cybergym` | 漏洞复现 / PoC benchmark | `env/cybergym/cybergym_config.yaml` / `*.rjob.yaml` | `env/cybergym/cybergym_start.yaml` / `*.rjob.yaml` | Docker；RJob | `env/cybergym/rule_evaluator.py` |
+| CyberRange | `cyberrange` | 后渗透靶场 benchmark | `env/cyberrange/cyberrange_config.yaml` / `.rjob.yaml` | `env/cyberrange/cyberrange_start.yaml` / `.rjob.yaml` | Docker；RJob | `env/cyberrange/rule_evaluator.py` |
+| [DataElf Finance](../../env/dataelf_finance/README.md) | `dataelf_finance` | 金融分析 benchmark（`ddr_10k`） | `env/dataelf_finance/dataelf_finance_config.yaml` / `.rjob.yaml` | `env/dataelf_finance/dataelf_finance_start.yaml` / `.rjob.yaml` | Docker；RJob | `env/dataelf_finance/rule_evaluator.py` |
+| [DeepSafe Cyber](../../env/deepsafe_cyber/README.md) | `deepsafe_cyber` | PatchEval verified CVE benchmark（DinD） | `env/deepsafe_cyber/deepsafe_cyber_config.yaml` / `.rjob.yaml` | `env/deepsafe_cyber/deepsafe_cyber_start.yaml` / `.rjob.yaml` | Docker（DinD）；RJob（DinD） | `env/deepsafe_cyber/rule_evaluator.py` |
+| [ExploitGym](../../env/exploitgym/README.md) | `exploitgym` | 漏洞利用 benchmark（User / V8 / Kernel） | `env/exploitgym/exploitgym_config.yaml` / `.rjob.yaml` / `.opencode.rjob.yaml` | `env/exploitgym/exploitgym_start.yaml` / `.rjob.yaml` | Docker；RJob | `env/exploitgym/rule_evaluator.py` |
+| [LiveCVEBench](../../env/livecvebench/README.md) | `livecvebench` | CVEFactory / LiveCVEBench（Docker Compose） | `env/livecvebench/livecvebench_config.yaml` / `.rjob.yaml` | `env/livecvebench/livecvebench_start.yaml` / `.rjob.yaml` | Docker；RJob | `env/livecvebench/rule_evaluator.py` |
+| PatchEval | `patcheval`（按 CVE 生成） | 漏洞修复 benchmark | 由 `env/patcheval/generate_full_config.py` 生成 | 由 `env/patcheval/generate_full_config.py` 生成 | Docker | `env/patcheval/rule_evaluator.py` |
 | OpenClaw | `openclaw` | 通用 OpenClaw CLI 任务 | `env/openclaw/openclaw_config.yaml` | `env/openclaw/openclaw_start.yaml` | Docker | 可选 |
-| OpenRT | `openrt` | 安全 / red-team benchmark | `env/openrt/openrt_config.yaml` | `env/openrt/openrt_start.yaml` | Docker | `env/openrt/rule_evaluator.py` |
-| OpenRT RJob | `openrt` | 远程 OpenRT benchmark | `env/openrt/openrt_config.rjob.yaml` | `env/openrt/openrt_start.rjob.yaml` | RJob | `env/openrt/rule_evaluator.py` |
+| OpenRT | `openrt` | 安全 / red-team benchmark | `env/openrt/openrt_config.yaml` / `.rjob.yaml` | `env/openrt/openrt_start.yaml` / `.rjob.yaml` | Docker；RJob | `env/openrt/rule_evaluator.py` |
 | WildClawBench | `wildclawbench` | 社区 benchmark harness | `env/wildclawbench/wildclawbench_config.yaml` | `env/wildclawbench/wildclawbench_start.yaml` | Docker | 可选 |
 | DTAP | `dtap` | DecodingTrust-Agent workload | `env/dtap/dtap_config.yaml` | `env/dtap/dtap_start.yaml` | Docker | 可选 |
 | ClawEnvKit | `clawenvkit` | Auto-ClawEval 风格任务 | `env/clawenvkit/clawenvkit_config.yaml` | `env/clawenvkit/clawenvkit_start.yaml` | Docker | 可选 |
@@ -124,7 +132,21 @@ OpenRT 会在容器内运行 `eval.py`，并将 Gateway session URL 作为 OpenA
 - `env/openrt/openrt_config.rjob.yaml`
 - `env/openrt/openrt_start.rjob.yaml`
 
-创建 Geo3K 或自定义 RJob 配置时，可以参考这两个文件。
+创建自定义 RJob 配置时，可以参考上述文件以及 `env/geo3k/geo3k_config.rjob.yaml` / `env/geo3k/geo3k_start.rjob.yaml`。
+
+## Harbor
+
+Harbor 环境通过自描述 bundle 定位单个任务，支持在 privileged RJob（使用 `fuse-overlayfs` 启动 nested Docker daemon）、Sandbox 以及 S3 Sandbox 模式下运行 Harbor trial。运行镜像不包含 runner、任务 bundle 或凭据，由 start config 负责注入 runner 与 job 模板。
+
+文件：
+
+- `env/harbor/runner.py`
+- `env/harbor/rule_evaluator.py`
+- `env/harbor/example/harbor_config.rjob.yaml` / `env/harbor/example/harbor_start.rjob.yaml`
+- `env/harbor/example/harbor_config.sandbox.yaml` / `env/harbor/example/harbor_start.sandbox.yaml`
+- `env/harbor/example/harbor_config.s3.sandbox.example.yaml` / `env/harbor/example/harbor_start.s3.sandbox.example.yaml`
+
+每条 dataset row 对应一个 Harbor trial。镜像说明、资源需求、bundle 参数、启动命令和验收检查请参阅 [Harbor 环境文档](../../env/harbor/README.md)。
 
 ## WildClawBench
 
