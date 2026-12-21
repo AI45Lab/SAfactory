@@ -38,6 +38,8 @@ python -m gateway --config gateway/config.local.yaml
 
 The gateway writes its service log to `logs/gateway.log` by default. Override that path with `SAFACTORY_GATEWAY_LOG_PATH`.
 
+At startup the gateway raises its soft `RLIMIT_NOFILE` to `65536` (or the process hard limit if lower). Override the target with `SAFACTORY_NOFILE_SOFT_LIMIT`; `0` or `off` disables the adjustment.
+
 ## Endpoints
 
 With the default `base_session_path: /v1/sessions`, the gateway exposes:

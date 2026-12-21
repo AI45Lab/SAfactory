@@ -291,6 +291,7 @@ When `container.runner_entrypoint.source` points to a local file, RJob mode embe
 |----------|---------|
 | `AIEVOBOX_GATEWAY_CONFIG` | Optional path used by `launcher.py` to validate model route keys before startup. |
 | `SAFACTORY_GATEWAY_LOG_PATH` | Gateway service log path. |
+| `SAFACTORY_NOFILE_SOFT_LIMIT` | Target soft `RLIMIT_NOFILE` raised at Launcher and Gateway startup. Defaults to `65536`; `0` or `off` disables the adjustment. Capped at the process hard limit. |
 | `AIEVOBOX_SQLITE_BULK_INSERT_BATCH_SIZE` | Override SQLite background env-row insert batch size. |
 | `AIEVOBOX_SQLITE_BULK_INSERT_PAUSE_S` | Pause between SQLite background insert batches. |
 

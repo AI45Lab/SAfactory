@@ -291,5 +291,6 @@ rjob:
 |------|------|
 | `AIEVOBOX_GATEWAY_CONFIG` | 可选路径，`launcher.py` 用它在启动前校验模型 route key。 |
 | `SAFACTORY_GATEWAY_LOG_PATH` | Gateway 服务日志路径。 |
+| `SAFACTORY_NOFILE_SOFT_LIMIT` | Launcher 与 Gateway 启动时抬高的 soft `RLIMIT_NOFILE` 目标值。默认 `65536`；`0` 或 `off` 表示不调整。上限受进程 hard limit 约束。 |
 | `AIEVOBOX_SQLITE_BULK_INSERT_BATCH_SIZE` | 覆盖 SQLite 后台环境行插入 batch size。 |
 | `AIEVOBOX_SQLITE_BULK_INSERT_PAUSE_S` | SQLite 后台插入 batch 之间的暂停时间。 |
