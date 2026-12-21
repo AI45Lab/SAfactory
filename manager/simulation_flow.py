@@ -151,7 +151,12 @@ class SimulationFlow:
         )
         self.manager_cfg = build_manager_runtime_config(self.cfg)
         cleanup_environments = resume_environments
-        if self.cfg.resume and self.cfg.mode == "rjob":
+        if self.cfg.resume and self.cfg.mode == "sandbox":
+            self.manager_cfg["cluster"]["resume_session_ids"] = {
+                row["env_id"] for row in resume_environments
+                if row.get("env_name") == "harbor" and row.get("env_id")
+            }
+        elif self.cfg.resume and self.cfg.mode == "rjob":
             cleanup_environments = select_generated_resume_environments(
                 job_id=self.cfg.job_id,
                 results_root=Path(self.cfg.resume_clean_files_root),

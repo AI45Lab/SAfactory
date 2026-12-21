@@ -261,7 +261,14 @@ class SandboxClusterBackend(ClusterBackend):
             await self._check_gateway_connectivity(
                 sandbox, cfg, timeout_s=float(cfg["bootstrap_timeout_s"]),
             )
-            run_command, runner_path = await self._prepare_instance(sandbox, cfg)
+            resume_session_id = ""
+            if (
+                env_name == "harbor"
+                and cfg["extensions"].get("runtimeClassName") == "kata"
+                and env_id in self._cluster_cfg.get("resume_session_ids", ())
+            ):
+                resume_session_id = env_id
+            run_command, runner_path = await self._prepare_instance(sandbox, cfg, resume_session_id)
         except (Exception, asyncio.CancelledError):
             try:
                 await self._terminate(sandbox_id, sandbox)
@@ -723,7 +730,9 @@ class SandboxClusterBackend(ClusterBackend):
                 await runtime_connection.close_transport_if_owned()
             raise
 
-    async def _prepare_instance(self, sandbox: Any, cfg: Dict[str, Any]) -> tuple[str, str]:
+    async def _prepare_instance(
+        self, sandbox: Any, cfg: Dict[str, Any], resume_session_id: str = "",
+    ) -> tuple[str, str]:
         result_root = str(cfg["result_artifact_root"])
         job_id = str(self._cluster_cfg.get("job_id") or "")
         result_dir = str(Path(result_root) / safe_path_part(job_id)) if job_id else result_root
@@ -748,6 +757,18 @@ class SandboxClusterBackend(ClusterBackend):
             files.append((source, PurePosixPath(target)))
 
         setup = sandbox_results_setup_command(result_dir)
+        if resume_session_id:
+            # Harbor reuses the job name and would otherwise read previous trials.
+            if not job_id or safe_path_part(resume_session_id) != resume_session_id:
+                raise RuntimeError("Unsafe Sandbox resume result path")
+            job = shlex.quote(result_dir)
+            session = shlex.quote("./" + resume_session_id)
+            setup += (
+                f' && (cd -P {job} && [ "$(pwd -P)" = {job} ]'
+                f" && [ ! -L {session} ] && ([ ! -e {session} ] || [ -d {session} ])"
+                f" && rm -rf -- {session}"
+                f" || {{ echo 'Failed to reset Harbor session' {session} >&2; exit 1; }})"
+            )
         if files:
             parents = sorted({str(target.parent) for _, target in files})
             setup += " && " + shlex.join(["mkdir", "-p", "--", *parents])
