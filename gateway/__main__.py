@@ -9,7 +9,6 @@ from pathlib import Path
 
 import uvicorn
 
-from core.runtime_limits import raise_nofile_soft_limit
 from gateway.app import create_app
 from gateway.config import load_gateway_config
 
@@ -89,7 +88,6 @@ def _setup_gateway_logging() -> str:
 def main(argv: Sequence[str] | None = None) -> None:
     args = _parse_args(argv)
     _setup_gateway_logging()
-    raise_nofile_soft_limit(logging.getLogger("gateway.__main__"))
     cfg = load_gateway_config(args.config)
     uvicorn.run(
         create_app(cfg),

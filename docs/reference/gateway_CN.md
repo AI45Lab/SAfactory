@@ -38,7 +38,7 @@ python -m gateway --config gateway/config.local.yaml
 
 Gateway 默认将服务日志写入 `logs/gateway.log`。可以用 `SAFACTORY_GATEWAY_LOG_PATH` 覆盖。
 
-Gateway 启动时会把 soft `RLIMIT_NOFILE` 抬高到 `65536`（若进程 hard limit 更低则取 hard limit）。可用 `SAFACTORY_NOFILE_SOFT_LIMIT` 覆盖目标值；设为 `0` 或 `off` 表示不调整。
+高并发场景下，请在启动 Gateway 的 shell 中先调高打开文件数 soft limit，见 [Configuration](configuration_CN.md) 的「打开文件数上限（RLIMIT_NOFILE）」。
 
 ## 端点
 
