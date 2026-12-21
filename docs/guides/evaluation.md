@@ -6,7 +6,16 @@ Safactory only supports environment-local Python rule evaluation. When evaluatio
 <agent-root>/<env_name>/rule_evaluator.py
 ```
 
-The default agent root is `env`. For an environment named `mybench`, the file must be `env/mybench/rule_evaluator.py`. If the file does not exist while `--enable-evaluation` is set, the episode is marked as failed with `rule evaluator not found` — omit the flag for integration-only runs. No YAML registration, `env_params` evaluator setting, or separate evaluation config is required.
+The default agent root is `env`. For an environment named `mybench`, the file must be `env/mybench/rule_evaluator.py`. No YAML registration, `env_params` evaluator path, or separate evaluation config is required.
+
+### How Evaluation Is Triggered
+
+Evaluation runs whenever either condition holds (see `manager/simulation_worker.py`):
+
+1. `--enable-evaluation` is passed to `launcher.py`; or
+2. The environment config sets `env_params.reward_source: runner`, which automatically discovers and runs that environment's `rule_evaluator.py` even without `--enable-evaluation`.
+
+Note: When evaluation is triggered but `<agent-root>/<env_name>/rule_evaluator.py` does not exist, non-truncated episodes are marked `failed` (`rule evaluator not found`) and truncated episodes are committed with `-1` (`TRUNCATED_NO_REWARD_SCORE`). Omit both `--enable-evaluation` and `reward_source: runner` for integration-only runs.
 
 ## Runtime Flow
 
@@ -14,7 +23,7 @@ The default agent root is `env`. For an environment named `mybench`, the file mu
 2. The launcher closes the gateway session and waits for trajectory persistence.
 3. It discovers `rule_evaluator.py` from the agent root and environment name.
 4. The rule reads the current case, runtime metrics, and trajectory, then returns a score from 0 to 10.
-5. Safactory writes the score back to trajectory `reward` / `step_reward` fields.
+5. Safactory commits the result back to trajectory `reward` / `step_reward` fields (see "Commit Semantics" below for failure and truncation handling).
 6. The runtime resource is released after evaluation.
 
 Docker, RJob, and Sandbox use the same flow.
@@ -94,6 +103,12 @@ The return value may be a number or a dict containing `score`, `normalized_score
 
 Synchronous rules run in a thread to avoid blocking async workers. Each evaluation has a default 60-second timeout, and total evaluator concurrency follows launcher worker concurrency.
 
+## Commit Semantics (Success / Failure / Truncation)
+
+- **Evaluation succeeded (`succeeded`)**: Commits the normalized `0–10` score to the trajectory. If the session was also `truncated`, the valid score is preserved and committed with status `truncated` (`is_truncated=True`).
+- **Non-truncated evaluation failure, timeout, or missing `rule_evaluator.py`**: `manager/simulation_worker.py` does **not** commit `0`. Instead, it marks the episode `failed` and records `error_text`.
+- **Truncated session without a valid reward** (evaluation not requested, failed, timed out, or missing `rule_evaluator.py`): Commits `-1` (`evaluator.eval_types.TRUNCATED_NO_REWARD_SCORE`) with status `truncated`, distinguishing "truncated without a score" from a graded `0`.
+
 ## Multiple Environments
 
 A job may contain multiple environments. Put one evaluator in each environment directory:
@@ -110,7 +125,7 @@ The lease environment name selects the file. Safactory does not read evaluator s
 
 | Symptom | Check |
 |---------|-------|
-| Evaluation does not run | Confirm `--enable-evaluation` is present and `<agent-root>/<env_name>/rule_evaluator.py` exists. |
+| Evaluation does not run | Confirm `--enable-evaluation` is present or `env_params.reward_source: runner` is configured, and `<agent-root>/<env_name>/rule_evaluator.py` exists. |
 | Score is always 0 | Confirm the runtime writes the raw result to `metrics` and the rule reads matching field names. |
-| Evaluation failure gives 0 reward | Inspect the rule evaluator exception; failures and timeouts are committed as 0. |
+| No reward committed or `-1` on failure/timeout | Inspect `error_text` and rule evaluator logs: non-truncated evaluation failures/timeouts are marked `failed` without committing `0`; truncated sessions without a valid reward commit `-1` (`TRUNCATED_NO_REWARD_SCORE`). |
 | Empty trajectory | Confirm gateway and launcher use the same SQLite DB URI and the runtime calls the model through the current gateway session. |
