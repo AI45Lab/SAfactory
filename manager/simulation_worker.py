@@ -4,8 +4,10 @@ import asyncio
 import inspect
 import logging
 import math
+import random
 import time
 from collections import deque
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from typing import Any, Dict, Optional
 
@@ -21,7 +23,7 @@ from evaluator.eval_types import (
     EvalStatus,
 )
 from evaluator.gateway_client import GatewayClient
-from evaluator.reward_committer import RewardCommitter
+from evaluator.reward_committer import RewardCommitter, RewardTarget
 from evaluator.rule_evaluator import discover_rule_eval_spec
 from evaluator.service import EvaluationService
 
@@ -294,7 +296,7 @@ class SimulationWorkerGroup:
             result: SimulationStartResult | None = None
             release_reusable: bool | None = None
             cancelled = False
-            gateway_finalized = self.gateway_client is None
+            gateway_finalized: bool | None = True if self.gateway_client is None else None
             try:
                 log.debug(
                     "worker=%d acquired agent=%s runtime=%s resource=%s reuse=%s",
@@ -330,7 +332,13 @@ class SimulationWorkerGroup:
                 result.total_reward = None
                 completion_mode = self._gateway_completion_mode(result)
                 trace.update_context(gateway_completion_mode=completion_mode)
+                reward_target = None
                 if self.gateway_client is not None:
+                    require_flush = (
+                        self.cfg.storage_type == "cloud"
+                        and completion_mode == "seal"
+                        and (evaluation_requested or result.truncated)
+                    )
                     with trace.span("gateway_finalize"):
                         gateway_finalized = await self._finalize_gateway_session(
                             result.session_id,
@@ -339,7 +347,15 @@ class SimulationWorkerGroup:
                             worker_id=worker_id,
                             agent_key=agent_key,
                             trace=trace,
+                            require_flush=require_flush,
                         )
+                    if require_flush and not gateway_finalized:
+                        with trace.span("gateway_reward_recovery"):
+                            reward_target = await self._recover_cloud_reward_target(
+                                result.session_id, **self._reward_route(lease),
+                            )
+                        if reward_target is not None:
+                            gateway_finalized = True
 
                 if not gateway_finalized:
                     result.status = "failed"
@@ -354,6 +370,7 @@ class SimulationWorkerGroup:
                         result,
                         lease,
                         trace,
+                        reward_target=reward_target,
                         artifacts={"metrics": dict(result.metrics or {})},
                     )
                     release_reusable = False
@@ -402,6 +419,7 @@ class SimulationWorkerGroup:
                                 await self.reward_committer.commit(
                                     session_id=result.session_id,
                                     eval_result=eval_result,
+                                    reward_target=reward_target,
                                     **self._reward_route(lease),
                                 )
                             result.total_reward = eval_result.normalized_score_10
@@ -414,6 +432,7 @@ class SimulationWorkerGroup:
                                 result,
                                 lease,
                                 trace,
+                                reward_target=reward_target,
                                 artifacts=dict(eval_result.artifacts or {}),
                                 eval_reason=eval_result.error_text or eval_result.reason,
                             )
@@ -426,6 +445,7 @@ class SimulationWorkerGroup:
                             result,
                             lease,
                             trace,
+                            reward_target=reward_target,
                             artifacts={"metrics": dict(result.metrics or {})},
                             eval_reason=(
                                 f"rule evaluator not found for environment {lease.agent_name!r}"
@@ -482,8 +502,8 @@ class SimulationWorkerGroup:
             finally:
                 try:
                     if self.gateway_client is not None and session is not None:
-                        if not gateway_finalized:
-                            gateway_finalized = await self._finalize_gateway_session(
+                        if gateway_finalized is None:
+                            await self._finalize_gateway_session(
                                 session.session_id,
                                 rollout_status=result.status if result is not None else "cancelled",
                                 completion_mode="abort",
@@ -597,7 +617,9 @@ class SimulationWorkerGroup:
         worker_id: int,
         agent_key: str,
         trace: PerfTrace | None = None,
-    ) -> bool:
+        require_flush: bool = False,
+    ) -> bool | None:
+        """Return None only when no close response arrived and cleanup should retry."""
         if self.gateway_client is None:
             return True
         reason = {
@@ -606,19 +628,23 @@ class SimulationWorkerGroup:
             "abort": "system_error",
         }[completion_mode]
         try:
-            if trace is None:
-                await self.gateway_client.close_session(
+            with trace.span("gateway_close_session") if trace is not None else nullcontext():
+                receipt = await self.gateway_client.close_session(
                     session_id,
                     reason=reason,
                     completion_mode=completion_mode,
                 )
-            else:
-                with trace.span("gateway_close_session"):
-                    await self.gateway_client.close_session(
-                        session_id,
-                        reason=reason,
-                        completion_mode=completion_mode,
-                    )
+            if require_flush and not (
+                isinstance(receipt, dict)
+                and receipt.get("status") == "closed"
+                and receipt.get("session_id", session_id) == session_id
+                and receipt.get("completion_mode", completion_mode) == completion_mode
+                and receipt.get("drained") is True
+                and receipt.get("telemetry_status") == "flushed"
+                and not receipt.get("client_timed_out")
+            ):
+                log.warning("Unconfirmed gateway close, checking Landing tail: session=%s", session_id)
+                return False
             return True
         except Exception as exc:
             log.warning(
@@ -630,7 +656,49 @@ class SimulationWorkerGroup:
                 session_id,
                 exc,
             )
-            return False
+            return None
+
+    async def _recover_cloud_reward_target(self, session_id: str, sub_job_id: str) -> RewardTarget | None:
+        """Only a fresh tail read after a confirmed seal can authorize a reward."""
+        assert self.gateway_client is not None and self.reward_committer is not None
+        expected = None
+        backoff_s = getattr(self.cfg, "gateway_close_retry_backoff_s", 10.0)
+        for attempt in range(3):
+            delay = min(40.0, backoff_s * 2**attempt)
+            await asyncio.sleep(delay * random.uniform(1.0, 1.2))
+            try:
+                status = await self.gateway_client.get_session_status(session_id)
+            except Exception as exc:
+                log.warning("Gateway status unavailable: session=%s error=%r", session_id, exc)
+                status = None
+
+            # Every failed seal must read the tail, even when the status request failed.
+            target = await self.reward_committer.read_latest_success_target(session_id, sub_job_id)
+            if not isinstance(status, dict):
+                continue
+            if status.get("close_telemetry_status") == "failed":
+                log.warning("Gateway telemetry failed: session=%s", session_id)
+                return None
+            if not (
+                status.get("status") == "closed"
+                and status.get("session_id", session_id) == session_id
+                and status.get("job_id", self.cfg.job_id) == self.cfg.job_id
+                and status.get("close_completion_mode") == "seal"
+                and status.get("close_drained") is True
+                and status.get("close_telemetry_status") == "flushed"
+                and not status.get("active_request_count")
+                and not status.get("active_stream_count")
+            ):
+                continue
+            expected = expected or await self.reward_committer.gateway_target(session_id)
+            if target is not None and (expected is None or target == expected):
+                log.info(
+                    "Recovered cloud reward: session=%s step=%d attempt=%d",
+                    session_id, target.step_id, attempt + 1,
+                )
+                return target
+        log.warning("Cloud reward recovery exhausted: session=%s", session_id)
+        return None
 
     async def _clean_gateway_session(self, session_id: str) -> None:
         if self.gateway_client is None:
@@ -712,6 +780,7 @@ class SimulationWorkerGroup:
         *,
         artifacts: dict[str, Any],
         eval_reason: str | None = None,
+        reward_target: RewardTarget | None = None,
     ) -> None:
         """Commit a truncated session that has no score as TRUNCATED_NO_REWARD_SCORE."""
         if self.reward_committer is None:
@@ -722,6 +791,7 @@ class SimulationWorkerGroup:
         with trace.span("reward_commit_truncated"):
             await self.reward_committer.commit(
                 session_id=result.session_id,
+                reward_target=reward_target,
                 eval_result=EvalResult(
                     session_id=result.session_id,
                     status=EvalStatus.TRUNCATED.value,

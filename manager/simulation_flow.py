@@ -413,6 +413,13 @@ class SimulationFlow:
             except Exception:
                 log.exception("agent start client close failed (ignored)")
 
+        if self.reward_committer is not None:
+            try:
+                with trace.span("reward_committer_close"):
+                    await self.reward_committer.close()
+            except Exception:
+                log.exception("reward committer close failed (ignored)")
+
         if self.gateway_client is not None:
             try:
                 with trace.span("gateway_client_close"):

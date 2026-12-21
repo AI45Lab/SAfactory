@@ -12,6 +12,10 @@ UpsertWriter = Callable[[List[Dict[str, Any]]], Awaitable[List[str]]]
 _STOP = object()
 
 
+class UnconfirmedUpsertError(RuntimeError):
+    """The writer could not confirm one or more submitted record IDs."""
+
+
 @dataclass(slots=True)
 class _UpsertRequest:
     rows: List[Dict[str, Any]]
@@ -19,7 +23,7 @@ class _UpsertRequest:
 
 
 class SessionStepUpsertBatcher:
-    """Serialize complete-row upserts and acknowledge them after persistence."""
+    """Serialize upserts and optionally require per-record confirmation."""
 
     def __init__(
         self,
@@ -28,8 +32,10 @@ class SessionStepUpsertBatcher:
         flush_interval: float = 10.0,
         batch_size: int = 100,
         queue_size: int = 1000,
+        require_confirmed_ids: bool = False,
     ) -> None:
         self._writer = writer
+        self._require_confirmed_ids = require_confirmed_ids
         self._flush_interval = max(0.0, float(flush_interval))
         self._batch_size = max(1, int(batch_size))
         self._queue: asyncio.Queue[_UpsertRequest | object] = asyncio.Queue(
@@ -103,29 +109,46 @@ class SessionStepUpsertBatcher:
                 return
 
     async def _flush(self, requests: List[_UpsertRequest]) -> None:
-        # Complete rows use last-enqueued-wins semantics for duplicate keys.
-        rows_by_key: Dict[tuple[str, str], Dict[str, Any]] = {}
+        # Complete rows remain last-enqueued-wins per (job, record). Confirmations
+        # carry only IDs, so differing patches or routes for one ID are ambiguous.
+        rows_by_key: Dict[str | tuple[str, str], Dict[str, Any]] = {}
+        conflicts: set[str] = set()
         for request in requests:
             for row in request.rows:
-                key = (str(row["job_id"]), str(row["record_id"]))
+                record_id = str(row["record_id"])
+                key = record_id if self._require_confirmed_ids else (str(row["job_id"]), record_id)
+                if self._require_confirmed_ids and key in rows_by_key and rows_by_key[key] != row:
+                    conflicts.add(record_id)
                 rows_by_key[key] = row
 
+        for record_id in conflicts:
+            del rows_by_key[record_id]
+
+        writer_error = None
+        confirmed = None
         try:
-            await self._writer(list(rows_by_key.values()))
+            written = await self._writer(list(rows_by_key.values())) if rows_by_key else []
+            if self._require_confirmed_ids:
+                confirmed = set(written)
         except Exception as exc:
             log.exception(
                 "Session-step batch upsert failed: requests=%d rows=%d",
                 len(requests),
                 len(rows_by_key),
             )
-            for request in requests:
-                if not request.future.done():
-                    request.future.set_exception(exc)
-            return
+            writer_error = exc
 
         for request in requests:
-            if not request.future.done():
-                request.future.set_result([
-                    str(row["record_id"])
-                    for row in request.rows
-                ])
+            if request.future.done():
+                continue
+            ids = [str(row["record_id"]) for row in request.rows]
+            if rejected := conflicts.intersection(ids):
+                request.future.set_exception(ValueError(f"Conflicting patches for {sorted(rejected)}"))
+            elif writer_error is not None:
+                request.future.set_exception(writer_error)
+            elif confirmed is not None and (missing := set(ids) - confirmed):
+                request.future.set_exception(
+                    UnconfirmedUpsertError(f"Unconfirmed record IDs: {sorted(missing)}")
+                )
+            else:
+                request.future.set_result(ids)

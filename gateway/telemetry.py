@@ -74,6 +74,7 @@ class TelemetryRecorder:
         self._synthetic_stop_total: defaultdict[str, int] = defaultdict(int)
         self._truncated_sessions: set[tuple[str | None, str, str]] = set()
         self._latest_success_step: dict[tuple[str | None, str, str], int] = {}
+        self._failed_sessions: set[tuple[str | None, str]] = set()
 
     async def start(self) -> None:
         if self._running:
@@ -204,6 +205,9 @@ class TelemetryRecorder:
                 _SessionFlushBarrier(binding.session_id, future)
             )
             await future
+        # Reaching a barrier only confirms that preceding writes have finished.
+        if (getattr(binding, "job_id", None), binding.session_id) in self._failed_sessions:
+            raise RuntimeError(f"Gateway telemetry lost records for session {binding.session_id}")
 
     async def latest_success_step_id(self, session_id: str, model: str, *, job_id: str | None = None) -> int | None:
         async with self._lock:
@@ -221,7 +225,9 @@ class TelemetryRecorder:
                 self._latest_success_step.pop(key, None)
             for key in truncated_keys:
                 self._truncated_sessions.discard(key)
-            return len(seq_keys) + len(latest_keys) + len(truncated_keys)
+            failed_keys = self._failed_sessions.intersection((job_id, sid) for sid in targets)
+            self._failed_sessions.difference_update(failed_keys)
+            return len(seq_keys) + len(latest_keys) + len(truncated_keys) + len(failed_keys)
 
     async def record_synthetic_stop(
         self,
@@ -264,23 +270,14 @@ class TelemetryRecorder:
 
                 try:
                     await self._write_queue_items(batch, writer_index=writer_index)
-                    self.flushed_total += sum(
-                        isinstance(item, tuple) for item in batch
-                    )
                 except asyncio.CancelledError:
                     raise
-                except Exception as exc:
+                except Exception:
                     log.exception(
                         "Gateway telemetry batch write failed: writer=%d records=%d",
                         writer_index,
                         sum(isinstance(item, tuple) for item in batch),
                     )
-                    for item in batch:
-                        if isinstance(item, _SessionFlushBarrier):
-                            if not item.future.done():
-                                item.future.set_exception(exc)
-                        else:
-                            await self._drop("write_failed")
                 finally:
                     for _ in batch:
                         queue.task_done()
@@ -300,12 +297,6 @@ class TelemetryRecorder:
                 continue
             try:
                 await self._write_queue_items(batch, writer_index=writer_index)
-                self.flushed_total += sum(isinstance(item, tuple) for item in batch)
-            except Exception as exc:
-                for item in batch:
-                    if isinstance(item, _SessionFlushBarrier) and not item.future.done():
-                        item.future.set_exception(exc)
-                raise
             finally:
                 for _ in batch:
                     queue.task_done()
@@ -380,7 +371,12 @@ class TelemetryRecorder:
                 record.seq_id,
                 record.requested_model,
             )
-            await self._write_record(binding, record)
+            try:
+                await self._write_record(binding, record)
+            except Exception:
+                if self.cfg.storage_type == "cloud":
+                    await self._drop("write_failed", (binding, record))
+                raise
             self.flushed_total += 1
             log.info(
                 "Gateway telemetry strict write complete: event_type=%s request_id=%s elapsed_ms=%.2f flushed_total=%d",
@@ -406,44 +402,25 @@ class TelemetryRecorder:
             return
 
         policy = self.cfg.telemetry_loss_policy
+        evicted = None
         if queue.full():
-            if policy == "drop_newest":
-                await self._drop("drop_newest")
+            if policy != "drop_oldest":
+                await self._drop("fail_closed_queue_full" if policy == "fail_closed" else "drop_newest", item)
                 return
-            if policy == "drop_oldest":
-                try:
-                    queue.get_nowait()
-                    queue.task_done()
-                except asyncio.QueueEmpty:
-                    pass
-                await self._drop("drop_oldest")
-            elif policy == "fail_closed":
-                await self._drop("fail_closed_queue_full")
-                return
+            evicted = queue.get_nowait()
+            queue.task_done()
 
-        try:
-            queue.put_nowait(item)
-            log.info(
-                "Gateway telemetry queued: event_type=%s request_id=%s session_id=%s seq_id=%s queued=%d",
-                record.event_type,
-                record.request_id,
-                record.session_id,
-                record.seq_id,
-                self.queue_depth(),
-            )
-        except asyncio.QueueFull:
-            if policy == "drop_oldest":
-                try:
-                    queue.get_nowait()
-                    queue.task_done()
-                    queue.put_nowait(item)
-                    await self._drop("drop_oldest")
-                    return
-                except asyncio.QueueEmpty:
-                    pass
-                except asyncio.QueueFull:
-                    pass
-            await self._drop("queue_full")
+        queue.put_nowait(item)
+        if evicted is not None:
+            await self._drop("drop_oldest", evicted)
+        log.info(
+            "Gateway telemetry queued: event_type=%s request_id=%s session_id=%s seq_id=%s queued=%d",
+            record.event_type,
+            record.request_id,
+            record.session_id,
+            record.seq_id,
+            self.queue_depth(),
+        )
 
     def _queue_for_session(
         self,
@@ -461,17 +438,34 @@ class TelemetryRecorder:
         writer_index: int,
     ) -> None:
         records: list[tuple[GatewaySessionBinding, GatewayTelemetryRecord]] = []
-        for item in items:
+        cloud = self.cfg.storage_type == "cloud"
+        error = None
+        # A barrier divides independent writes. Attribute loss only to the
+        # failed write, and continue draining other sessions on this writer.
+        for item in (*items, None):
             if isinstance(item, tuple):
+                if error is not None and not cloud:
+                    await self._drop("write_failed", item)
+                    continue
                 records.append(item)
-                continue
+                if self._async_writes or not cloud:
+                    continue
             if records:
-                await self._write_batch(records, writer_index=writer_index)
+                try:
+                    await self._write_batch(records, writer_index=writer_index)
+                    self.flushed_total += len(records)
+                except Exception as exc:
+                    error = exc
+                    for dropped in records:
+                        await self._drop("write_failed", dropped)
                 records = []
-            if not item.future.done():
-                item.future.set_result(None)
-        if records:
-            await self._write_batch(records, writer_index=writer_index)
+            if isinstance(item, _SessionFlushBarrier) and not item.future.done():
+                if error is not None and not cloud:
+                    item.future.set_exception(error)
+                else:
+                    item.future.set_result(None)
+        if error is not None:
+            raise error
 
     async def _write_batch(
         self,
@@ -543,8 +537,15 @@ class TelemetryRecorder:
             trace.emit_summary(status="failed", error_type=type(exc).__name__, error=str(exc))
             raise
 
-    async def _drop(self, reason: str) -> None:
+    async def _drop(self, reason: str, item: TelemetryQueueItem) -> None:
+        if isinstance(item, _SessionFlushBarrier):
+            if not item.future.done():
+                item.future.set_exception(RuntimeError("Gateway telemetry flush barrier evicted"))
+            return
+        binding, record = item
         async with self._lock:
+            if self.cfg.storage_type == "cloud":
+                self._failed_sessions.add((record.job_id or binding.job_id, record.session_id))
             self.dropped_total += 1
             self.dropped_by_reason[reason] += 1
         log.warning("Gateway telemetry dropped record: reason=%s dropped_total=%d", reason, self.dropped_total)

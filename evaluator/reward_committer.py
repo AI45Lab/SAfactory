@@ -4,9 +4,14 @@ import asyncio
 import json
 import logging
 import uuid
+from collections import defaultdict
+from ctypes import c_float
+from dataclasses import dataclass
 from typing import Any
 
+from core.data_manager.contracts import gateway_record_id
 from core.data_manager.manager import DataManager
+from core.data_manager.upsert_batcher import SessionStepUpsertBatcher, UnconfirmedUpsertError
 from core.perf_trace import PerfTrace
 from evaluator.eval_types import EvalResult, EvalStatus, to_jsonable
 from evaluator.trajectory_policy import (
@@ -16,6 +21,14 @@ from evaluator.trajectory_policy import (
 )
 
 log = logging.getLogger("evaluator.reward_committer")
+
+_REWARD_FIELDS = ("step_reward", "reward", "is_terminal", "is_truncated", "is_session_completed", "eval")
+
+
+@dataclass(frozen=True, slots=True)
+class RewardTarget:
+    step_id: int
+    record_id: str
 
 
 class RewardCommitter:
@@ -43,6 +56,20 @@ class RewardCommitter:
         self.llm_model = str(llm_model or "")
         self.db_read_retries = max(0, int(db_read_retries))
         self.db_buffer_interval_s = max(0.0, float(db_buffer_interval_s))
+        self._tail_reads = asyncio.Semaphore(2)
+        self._reward_batcher = None
+        if self.storage_type == "cloud" and self.gateway_client is not None:
+            self._reward_batcher = SessionStepUpsertBatcher(
+                self._flush_cloud_reward_patches,
+                batch_size=32,
+                flush_interval=0.2,
+                queue_size=512,
+                require_confirmed_ids=True,
+            )
+
+    async def close(self) -> None:
+        if self._reward_batcher is not None:
+            await self._reward_batcher.close()
 
     async def commit(
         self,
@@ -50,6 +77,7 @@ class RewardCommitter:
         session_id: str,
         eval_result: EvalResult,
         sub_job_id: str | None = None,
+        reward_target: RewardTarget | None = None,
     ) -> None:
         if eval_result.status not in {
             EvalStatus.SUCCEEDED,
@@ -87,6 +115,7 @@ class RewardCommitter:
                     session_id=session_id,
                     eval_result=eval_result,
                     sub_job_id=sub_job_id,
+                    reward_target=reward_target,
                 )
             log.info(
                 "EVAL REWARD commit complete: session=%s score=%.4f",
@@ -107,6 +136,7 @@ class RewardCommitter:
         session_id: str,
         eval_result: EvalResult,
         sub_job_id: str | None,
+        reward_target: RewardTarget | None,
     ) -> None:
         truncated = eval_result.status in {
             EvalStatus.TRUNCATED,
@@ -114,13 +144,6 @@ class RewardCommitter:
         }
         is_cloud = self.storage_type == "cloud"
         route = {"sub_job_id": sub_job_id or self.data_manager.job_id} if is_cloud else {}
-        rows, target = await self._read_reward_target(session_id, route)
-        log.info(
-            "EVAL REWARD rows: session=%s total_rows=%d target_found=%s",
-            session_id,
-            len(rows),
-            target is not None,
-        )
         evaluation = self._build_eval_payload(session_id=session_id, eval_result=eval_result)
         reward_updates: dict[str, Any] = {
             "step_reward": eval_result.normalized_score_10,
@@ -131,7 +154,18 @@ class RewardCommitter:
         }
         if is_cloud:
             reward_updates["eval"] = evaluation
+            if self._reward_batcher is not None:
+                await self._commit_cloud_reward(session_id, route["sub_job_id"], reward_updates, reward_target)
+                return
 
+        # SQLite and standalone evaluators without a Gateway use persisted targets.
+        rows, target = await self._read_reward_target(session_id, route)
+        log.info(
+            "EVAL REWARD rows: session=%s total_rows=%d target_found=%s",
+            session_id,
+            len(rows),
+            target is not None,
+        )
         if target is None:
             summary_metadata: dict[str, Any] = {"event_type": "evaluation_summary"}
             if not is_cloud:
@@ -188,6 +222,135 @@ class RewardCommitter:
             raise RuntimeError(
                 f"Cannot commit evaluation reward: session row was not updated for {session_id}"
             )
+
+    async def read_latest_success_target(self, session_id: str, sub_job_id: str) -> RewardTarget | None:
+        """Read one fresh Landing tail. Never retain request payloads across evaluation."""
+        if not all((self.data_manager.job_id, sub_job_id, session_id, self.llm_model)):
+            raise ValueError("Cloud reward lookup requires a job, sub-job, session and model")
+        async with self._tail_reads:
+            try:
+                rows = await self.data_manager.list_session_steps(
+                    session_id,
+                    job_id=self.data_manager.job_id,
+                    sub_job_id=sub_job_id,
+                    llm_model=self.llm_model,
+                    latest_first=True,
+                    limit=10,
+                    columns=["record_id", "step_id", "llm_model", "created_at", "meta_json"],
+                    checkout_latest=True,
+                )
+            except Exception as exc:
+                log.warning("EVAL REWARD tail query failed: session=%s error=%r", session_id, exc)
+                return None
+            row = select_reward_target(rows, llm_model=self.llm_model, require_http_200=True)
+            if not row or not row.get("record_id") or int(row.get("step_id") or 0) <= 0:
+                return None
+            return RewardTarget(int(row["step_id"]), row["record_id"])
+
+    def _record_id(self, session_id: str, step_id: int) -> str:
+        return gateway_record_id(
+            job_id=self.data_manager.job_id, session_id=session_id, step_id=step_id, llm_model=self.llm_model,
+        )
+
+    async def gateway_target(self, session_id: str) -> RewardTarget | None:
+        try:
+            step_id = await self.gateway_client.get_latest_success_step(session_id, self.llm_model)
+        except Exception as exc:
+            log.warning("EVAL REWARD target lookup failed: session=%s error=%r", session_id, exc)
+            return None
+        if type(step_id) is not int or step_id <= 0:
+            return None
+        return RewardTarget(step_id, self._record_id(session_id, step_id))
+
+    async def _resolve_cloud_target(self, session_id: str, sub_job_id: str) -> RewardTarget:
+        for attempt in range(self.db_read_retries + 1):
+            if attempt:
+                await asyncio.sleep(self.db_buffer_interval_s)
+            target = await self.gateway_target(session_id)
+            if target is not None:
+                return target
+        for attempt in range(max(1, self.db_read_retries)):
+            if attempt:
+                await asyncio.sleep(self.db_buffer_interval_s)
+            target = await self.read_latest_success_target(session_id, sub_job_id)
+            if target is not None:
+                return target
+        raise RuntimeError(f"Cannot commit evaluation reward: unknown Gateway target for {session_id}")
+
+    async def _commit_cloud_reward(
+        self, session_id: str, sub_job_id: str, updates: dict[str, Any], reward_target: RewardTarget | None,
+    ) -> None:
+        """Pin one target for all write retries, including a target recovered before evaluation."""
+        assert self._reward_batcher is not None
+        if not self.llm_model:
+            raise ValueError("Cloud Gateway rewards require a model")
+        job_id = self.data_manager.job_id
+        target = reward_target or await self._resolve_cloud_target(session_id, sub_job_id)
+        # Partial upsert matches only job and ID. Reject a stale or cross-session target before writing.
+        if target.step_id <= 0 or target.record_id != self._record_id(session_id, target.step_id):
+            raise ValueError(f"Invalid Gateway reward target for session {session_id}")
+        patch = {
+            "job_id": job_id,
+            "sub_job_id": sub_job_id,
+            "record_id": target.record_id,
+            "dataset_type": "RL",
+            **updates,
+        }
+        # Wait in the producer so a delayed Landing row never blocks the shared writer.
+        for attempt in range(self.db_read_retries + 1):
+            try:
+                await self._reward_batcher.submit([patch])
+                return
+            except UnconfirmedUpsertError as exc:
+                if attempt == self.db_read_retries:
+                    raise RuntimeError(
+                        f"Cannot commit evaluation reward: unconfirmed Gateway step {target.step_id} for {session_id}"
+                    ) from exc
+                log.warning(
+                    "EVAL REWARD retrying unconfirmed row: session=%s step=%d attempt=%d",
+                    session_id, target.step_id, attempt + 1,
+                )
+                await asyncio.sleep(self.db_buffer_interval_s)
+
+    async def _flush_cloud_reward_patches(self, patches: list[dict[str, Any]]) -> list[str]:
+        groups: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+        for patch in patches:
+            groups[patch["job_id"], patch["sub_job_id"]].append(patch)
+
+        confirmed = []
+        for (job_id, sub_job_id), group in groups.items():
+            try:
+                # Partial upsert ignores missing rows. Its return value is the input IDs.
+                await self.data_manager.patch_session_step_rows(group)
+                confirmed.extend(await self._verify_cloud_reward_batch(job_id, sub_job_id, group))
+            except Exception:
+                log.exception(
+                    "EVAL REWARD batch failed: job=%s shard=%s rows=%d", job_id, sub_job_id, len(group),
+                )
+        return confirmed
+
+    async def _verify_cloud_reward_batch(
+        self, job_id: str, sub_job_id: str, patches: list[dict[str, Any]],
+    ) -> list[str]:
+        rows = await self.data_manager.list_session_steps_by_record_ids(
+            job_id=job_id,
+            sub_job_id=sub_job_id,
+            record_ids=[patch["record_id"] for patch in patches],
+            columns=["record_id", *_REWARD_FIELDS],
+            checkout_latest=True,
+        )
+        by_id: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for row in rows:
+            by_id[row["record_id"]].append(row)
+
+        confirmed = []
+        for patch in patches:
+            matches = by_id[patch["record_id"]]
+            if len(matches) != 1:
+                continue
+            if _matches_cloud_reward(matches[0], patch):
+                confirmed.append(patch["record_id"])
+        return confirmed
 
     async def _read_reward_target(
         self,
@@ -326,6 +489,17 @@ class RewardCommitter:
         if grade is not None:
             payload["grade"] = to_jsonable(grade)
         return payload
+
+
+def _matches_cloud_reward(row: dict[str, Any], patch: dict[str, Any]) -> bool:
+    for field in _REWARD_FIELDS:
+        value, expected = row.get(field), patch[field]
+        if value == expected:
+            continue
+        # Landing stores the score columns as float32. The JSON eval retains full precision.
+        if field not in ("step_reward", "reward") or value != c_float(expected).value:
+            return False
+    return True
 
 
 def _merge_meta_json(existing: Any, new_metadata: dict[str, Any]) -> str:
