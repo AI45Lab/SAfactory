@@ -38,6 +38,8 @@ python -m gateway --config gateway/config.local.yaml
 
 The gateway writes its service log to `logs/gateway.log` by default. Override that path with `SAFACTORY_GATEWAY_LOG_PATH`.
 
+Under high concurrency, raise the open-file soft limit in the shell before starting the gateway; see [Open File Limit](configuration.md#open-file-limit-rlimit_nofile).
+
 ## Endpoints
 
 With the default `base_session_path: /v1/sessions`, the gateway exposes:

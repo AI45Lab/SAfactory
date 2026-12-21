@@ -38,6 +38,8 @@ python -m gateway --config gateway/config.local.yaml
 
 Gateway 默认将服务日志写入 `logs/gateway.log`。可以用 `SAFACTORY_GATEWAY_LOG_PATH` 覆盖。
 
+高并发场景下，请在启动 Gateway 的 shell 中先调高打开文件数 soft limit，见 [Configuration](configuration_CN.md) 的「打开文件数上限（RLIMIT_NOFILE）」。
+
 ## 端点
 
 默认 `base_session_path: /v1/sessions` 时，gateway 暴露以下端点：

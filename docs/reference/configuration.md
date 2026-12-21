@@ -294,11 +294,31 @@ When `container.runner_entrypoint.source` points to a local file, RJob mode embe
 | `AIEVOBOX_SQLITE_BULK_INSERT_BATCH_SIZE` | Override SQLite background env-row insert batch size. |
 | `AIEVOBOX_SQLITE_BULK_INSERT_PAUSE_S` | Pause between SQLite background insert batches. |
 
+## Open File Limit (RLIMIT_NOFILE)
+
+Gateway and Launcher open one file descriptor per concurrent session socket plus the files of the storage tables they read. With hundreds of concurrent sessions, the default soft `RLIMIT_NOFILE` (usually 1024) can be exhausted and new sockets or table reads fail with `[Errno 24] Too many open files`.
+
+`RLIMIT_NOFILE` is a kernel-maintained per-process resource limit. Safactory does not change it at runtime, and an environment variable cannot set it. Raise the soft limit in the shell before starting Gateway and Launcher; child processes inherit it:
+
+```bash
+ulimit -n 65536
+python -m gateway --config gateway/config.local.yaml
+```
+
+```bash
+ulimit -n 65536
+python launcher.py ...
+```
+
+- Check the current values with `ulimit -Sn` (soft) and `ulimit -Hn` (hard).
+- The soft limit cannot exceed the hard limit. If `ulimit -n 65536` fails, the hard limit is lower: raise it on the host or configure the container ulimit, for example `docker run --ulimit nofile=65536:65536 ...`. Kubernetes pods do not expose a ulimit field; set it in the container runtime or node configuration.
+
 ## Common Pitfalls
 
 | Symptom | Fix |
 |---------|-----|
 | `unrecognized arguments: --env-config` | v2 uses `--agent-config`, not the old `--env-config`. |
+| `[Errno 24] Too many open files` under high concurrency | Raise the open-file soft limit before starting Gateway and Launcher; see [Open File Limit](#open-file-limit-rlimit_nofile). |
 | `unrecognized arguments: --llm-base-url` | Model endpoints live in gateway `llm_routes`; launcher uses `--llm-model` route keys. |
 | Gateway and launcher start but evaluator sees no rows | Ensure gateway `storage_config.db_url` equals launcher `--db-path`. |
 | Docker runtime cannot reach gateway on localhost | Add `--add-host=host.docker.internal:host-gateway` and use the helper-provided gateway session URL inside the runtime. |

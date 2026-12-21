@@ -293,3 +293,22 @@ rjob:
 | `SAFACTORY_GATEWAY_LOG_PATH` | Gateway 服务日志路径。 |
 | `AIEVOBOX_SQLITE_BULK_INSERT_BATCH_SIZE` | 覆盖 SQLite 后台环境行插入 batch size。 |
 | `AIEVOBOX_SQLITE_BULK_INSERT_PAUSE_S` | SQLite 后台插入 batch 之间的暂停时间。 |
+
+## 打开文件数上限（RLIMIT_NOFILE）
+
+Gateway 和 Launcher 会为每个并发会话 socket 以及读取的存储表文件各占用一个文件描述符。并发会话达到数百个时，默认的 soft `RLIMIT_NOFILE`（通常为 1024）可能耗尽，新建 socket 或读取表文件会报 `[Errno 24] Too many open files`。
+
+`RLIMIT_NOFILE` 是内核维护的进程级资源限制。Safactory 不在运行时代码里修改它，也无法通过环境变量设置。请在启动 Gateway 和 Launcher 的 shell 中先调高 soft limit，子进程会继承该限制：
+
+```bash
+ulimit -n 65536
+python -m gateway --config gateway/config.local.yaml
+```
+
+```bash
+ulimit -n 65536
+python launcher.py ...
+```
+
+- 用 `ulimit -Sn`（soft）和 `ulimit -Hn`（hard）查看当前值。
+- soft limit 不能超过 hard limit。若 `ulimit -n 65536` 失败，说明 hard limit 更低，需要在宿主机或容器运行时上调整，例如 `docker run --ulimit nofile=65536:65536 ...`；Kubernetes Pod 没有 ulimit 字段，需要在容器运行时或节点配置中设置。
