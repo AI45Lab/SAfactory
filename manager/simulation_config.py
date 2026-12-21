@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 import yaml
 
 from core.http.gateway_urls import job_sessions_url
-from env.harbor.s3.input_storage import normalize_input_storage
+from s3.input_storage import normalize_input_storage
 
 from .types import SimulationRunConfig
 

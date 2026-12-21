@@ -10,7 +10,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from clusters.sandbox_cluster import run_sandbox_command, sandbox_results_setup_command
-from env.harbor.s3.input_storage import (
+from s3.input_storage import (
     InputPreparationError,
     S3BundlePreparer,
     SandboxFilesTransport,

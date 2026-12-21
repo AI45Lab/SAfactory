@@ -26,7 +26,7 @@ from typing import Any, Mapping
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-log = logging.getLogger("env.harbor.s3.input_storage")
+log = logging.getLogger("s3.input_storage")
 
 MAX_PLAN_BYTES = 8 * 1024 * 1024
 MAX_RECEIPT_BYTES = 8192

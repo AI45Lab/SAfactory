@@ -16,7 +16,7 @@ from clusters.rjob_cluster import (
     merge_env_dicts as _merge_dicts,
 )
 from core.perf_trace import PerfTrace
-from env.harbor.s3.input_storage import (
+from s3.input_storage import (
     InputPreparationError,
     PreparedPlan,
     ResultsDirTransport,
