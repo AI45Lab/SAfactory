@@ -45,6 +45,7 @@ DOWNLOAD_STDERR_CODES = {
     "shared Harbor inputs are unreadable": "shared_inputs_unreadable",
     "locked shared image archive is missing or invalid": "shared_archive_invalid",
     "bundle destination must be an existing absolute directory without symbolic links": "invalid_local_bundle_root",
+    "download plan has no input objects": "empty_s3_task_prefix",
 }
 DOWNLOAD_TIMEOUT_STDERR = "input download deadline or authorization expired"
 
@@ -339,6 +340,9 @@ def plan_s3_bundle(
                     raise InputPreparationError("plan", "invalid_s3_page")
                 continuation = {"ContinuationToken": next_token}
 
+            if not objects:
+                raise InputPreparationError("plan", "empty_s3_task_prefix")
+
             ttl = profile.url_ttl_s
             expires_at = time.time() + ttl
             files = []
@@ -585,7 +589,8 @@ def parse_receipt(
     count, size = receipt.get("file_count"), receipt.get("bytes")
     elapsed, digest = receipt.get("elapsed_s"), receipt.get("lock_sha256")
     if (
-        type(count) is not int or count != expected_count
+        type(count) is not int or count < 1 or count != expected_count
+        or type(expected_count) is not int or expected_count < 1
         or type(size) is not int or size != expected_bytes
         or type(elapsed) not in (float, int) or not math.isfinite(elapsed) or elapsed < 0
         or (digest is not None and (

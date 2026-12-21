@@ -513,6 +513,18 @@ class RJobEpisodeRunner:
         terminal_status: str,
         logs_text: str,
     ) -> SimulationStartResult:
+        timed_out = error.stage == "download" and error.code == "timeout"
+        metrics = {
+            "runtime": "rjob",
+            "rjob_name": job_name,
+            "rjob_status": terminal_status,
+            "phase": "input_prepare",
+            "input_prepare_stage": error.stage,
+            "input_prepare_code": error.code,
+            "logs_tail": tail(logs_text),
+        }
+        if timed_out:
+            metrics["timeout_layer"] = "rjob_input"
         return SimulationStartResult(
             session_id=request.session_id,
             status="failed",
@@ -520,16 +532,8 @@ class RJobEpisodeRunner:
             step_count=0,
             terminated=True,
             truncated=False,
-            error_text=str(error),
-            metrics={
-                "runtime": "rjob",
-                "rjob_name": job_name,
-                "rjob_status": terminal_status,
-                "phase": "input_prepare",
-                "input_prepare_stage": error.stage,
-                "input_prepare_code": error.code,
-                "logs_tail": tail(logs_text),
-            },
+            error_text="RJob input download timed out" if timed_out else str(error),
+            metrics=metrics,
         )
 
     def _result_from_terminal_status(

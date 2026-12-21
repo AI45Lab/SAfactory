@@ -618,6 +618,11 @@ def load_simulation_run_config(args: Any) -> SimulationRunConfig:
             default=5,
             minimum=1,
         ),
+        circuit_breaker_consecutive_empty_inputs=_int_at_least(
+            getattr(args, "circuit_breaker_consecutive_empty_inputs", 5),
+            default=5,
+            minimum=1,
+        ),
     )
 
 

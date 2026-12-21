@@ -74,8 +74,12 @@ class _SimulationCircuitBreaker:
         self.failure_rate_threshold = min(1.0, max(0.0, float(cfg.circuit_breaker_failure_rate)))
         self.timeout_rate_threshold = min(1.0, max(0.0, float(cfg.circuit_breaker_timeout_rate)))
         self.consecutive_timeout_limit = max(1, int(cfg.circuit_breaker_consecutive_timeouts or 1))
+        self.consecutive_empty_input_limit = max(
+            1, int(cfg.circuit_breaker_consecutive_empty_inputs or 1)
+        )
         self._samples: deque[tuple[bool, bool]] = deque(maxlen=self.window)
         self._consecutive_timeouts = 0
+        self._consecutive_empty_inputs = 0
         self._opened = asyncio.Event()
         self._reason = ""
         self._lock = asyncio.Lock()
@@ -97,11 +101,15 @@ class _SimulationCircuitBreaker:
 
         failed = str(result.status or "").lower() != "succeeded"
         timed_out = self._is_timeout(result)
+        empty_input = self._is_empty_input(result)
         async with self._lock:
             if self._opened.is_set():
                 return False
             self._samples.append((failed, timed_out))
             self._consecutive_timeouts = self._consecutive_timeouts + 1 if timed_out else 0
+            self._consecutive_empty_inputs = (
+                self._consecutive_empty_inputs + 1 if empty_input else 0
+            )
 
             reason = self._evaluate_locked()
             if not reason:
@@ -111,6 +119,8 @@ class _SimulationCircuitBreaker:
             return True
 
     def _evaluate_locked(self) -> str:
+        if self._consecutive_empty_inputs >= self.consecutive_empty_input_limit:
+            return f"empty_inputs={self._consecutive_empty_inputs}"
         if self._consecutive_timeouts >= self.consecutive_timeout_limit:
             return f"consecutive_timeouts={self._consecutive_timeouts}"
 
@@ -135,11 +145,18 @@ class _SimulationCircuitBreaker:
         return ""
 
     @classmethod
+    def _is_empty_input(cls, result: SimulationStartResult) -> bool:
+        metrics = result.metrics if isinstance(result.metrics, dict) else {}
+        return str(metrics.get("input_prepare_code") or "").strip() == "empty_s3_task_prefix"
+
+    @classmethod
     def _is_timeout(cls, result: SimulationStartResult) -> bool:
         if bool(result.truncated):
             return True
         metrics = result.metrics if isinstance(result.metrics, dict) else {}
         if str(metrics.get("timeout_layer") or "").strip():
+            return True
+        if str(metrics.get("input_prepare_code") or "").strip() == "timeout":
             return True
         text = " ".join(
             [

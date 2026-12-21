@@ -103,6 +103,7 @@ python launcher.py \
 | Circuit breaker | `--circuit-breaker-failure-rate` | `0.8` | 失败率阈值。 |
 | Circuit breaker | `--circuit-breaker-timeout-rate` | `0.5` | 超时率阈值。 |
 | Circuit breaker | `--circuit-breaker-consecutive-timeouts` | `5` | 连续超时阈值。 |
+| Circuit breaker | `--circuit-breaker-consecutive-empty-inputs` | `5` | 连续空 S3 任务目录阈值。 |
 | Logging | `--log-dir` | `logs` | 运行日志根目录。 |
 | Logging | `--run-name` | 空 | 可选运行目录前缀。 |
 | Logging | `--console-log-level` | `INFO` | 控制台日志级别。 |
