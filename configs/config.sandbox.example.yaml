@@ -1,3 +1,6 @@
+# Sandbox global configuration template (launcher --sandbox-config); task data comes from S3.
+# Companion agent/start configs: harbor_{claudecode,opencode}_{config,start}.s3.sandbox.yaml
+# Credentials are referenced by environment variable name only; values belong in .env or the shell environment.
 sandbox:
   # Control-plane settings shared with sandbox/create_sandbox.py and run_harbor_runner_task.py.
   # domain excludes the scheme and /v1; a full URL is also accepted.
@@ -12,7 +15,8 @@ sandbox:
   # The direct API creation request declares this TCP port for execd proxy/endpoint access.
   command_port: 44772
 
-  # Use an address reachable from the Sandbox cluster.
+  # Address reachable from the Sandbox cluster; keep its host listed in
+  # network.allow below and in sync with launcher --gateway-base-url.
   gateway_base_url: "http://YOUR_GATEWAY_HOST:8000/v1/sessions"
 
   # Global egress policy for all instances created by launcher --mode sandbox.
@@ -20,23 +24,68 @@ sandbox:
   # and required services (IP, CIDR, domain or '*.example.com'; no URLs/ports).
   # deny only narrows allow; agent start configs cannot override this policy.
   network:
-    allow: []
+    allow:
+      # Gateway host; must match gateway_base_url above. Add one entry per Gateway instance in use.
+      - "YOUR_GATEWAY_HOST"
+      # S3 endpoint host(s): input_bundle.py inside the Sandbox downloads bundles via presigned
+      # URLs. Add one entry per endpoint actually used; use the full FQDN (wildcard domains do
+      # not work as allow rules for the Gateway or S3 endpoints).
+      - "s3.example.com"
+      - "100.96.0.0/12"
+      # Internal mirror / PyPI hosts.
+      - "mirrors.i.h.pjlab.org.cn"
+      - "pypi.i.h.pjlab.org.cn"
     deny: []
 
-  lifecycle_minutes: 120
+  lifecycle_minutes: 600
   request_timeout_s: 60
   create_timeout_s: 600
   bootstrap_timeout_s: 120
-  cancel_timeout_s: 10
-  command_timeout_s: 720
-  startup_concurrency: 8
-  # Each episode gets one instance; its runner command executes through execd.
+  command_timeout_s: 23100
+  startup_concurrency: 10
+  execution_mode: execd_command
+  lifecycle_policy: per_episode
   idle_entrypoint: ["tail", "-f", "/dev/null"]
-  poll_interval_s: 2
+  poll_interval_s: 3
   result_artifact_root: "/sandbox-data/results"
   use_server_proxy: true
   skip_health_check: false
   cleanup_on_finish: true
+
+
+input_storage:
+  # Per-episode input preparation limit (list objects, sign URLs, download, unpack).
+  prepare_timeout_s: 1800
+  max_concurrent_preparations: 60
+
+  # S3 profiles for task bundles. The profile name matches
+  # env_params.bundle_source.profile in the agent config.
+  # Object path = <prefix>/<task_id>/...
+  s3_profiles:
+    harbor-demo:
+      endpoint_url: "https://s3.example.com"
+      bucket: "harbor-bundles"
+      prefix: "harbor-delivery"
+      region_name: "us-east-1"
+      addressing_style: "path"
+      # The launcher reads credentials from these environment variables; the
+      # Sandbox itself only receives presigned URLs.
+      access_key_id_env: "HARBOR_S3_ACCESS_KEY_ID"
+      secret_access_key_env: "HARBOR_S3_SECRET_ACCESS_KEY"
+      # Presigned URL TTL in seconds; keep it >= prepare_timeout_s.
+      url_ttl_s: 7200
+
+    # Add one profile per endpoint/bucket; profiles may use different
+    # credential environment variable names. Example:
+    # harbor-demo-secondary:
+    #   endpoint_url: "https://s3-secondary.example.com"
+    #   bucket: "another-bucket"
+    #   prefix: "another-prefix"
+    #   region_name: "us-east-1"
+    #   addressing_style: "path"
+    #   access_key_id_env: "HARBOR_S3_SECONDARY_ACCESS_KEY_ID"
+    #   secret_access_key_env: "HARBOR_S3_SECONDARY_SECRET_ACCESS_KEY"
+    #   url_ttl_s: 7200
 
   # Explicit mounts keep project inputs available and persist results/<job-id>/<session-id>.
   # Prepare the project results directory with permissions writable by the Sandbox UID mapping.
