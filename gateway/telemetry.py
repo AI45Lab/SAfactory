@@ -7,7 +7,7 @@ import random
 import time
 import zlib
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any
 
@@ -43,6 +43,12 @@ class _SessionFlushBarrier:
     future: asyncio.Future[None]
 
 
+@dataclass
+class _SessionPending:
+    count: int = 0
+    idle: asyncio.Event = field(default_factory=asyncio.Event)
+
+
 TelemetryQueueItem = tuple[GatewaySessionBinding, GatewayTelemetryRecord] | _SessionFlushBarrier
 
 
@@ -75,6 +81,7 @@ class TelemetryRecorder:
         self._truncated_sessions: set[tuple[str | None, str, str]] = set()
         self._latest_success_step: dict[tuple[str | None, str, str], int] = {}
         self._failed_sessions: set[tuple[str | None, str]] = set()
+        self._pending_sessions: dict[tuple[str | None, str], _SessionPending] = {}
 
     async def start(self) -> None:
         if self._running:
@@ -118,6 +125,11 @@ class TelemetryRecorder:
                     task.cancel()
                 await asyncio.gather(*self._writer_tasks, return_exceptions=True)
                 self._writer_tasks = []
+                if self._async_writes:
+                    for queue in self._queues:
+                        while not queue.empty():
+                            await self._drop("writer_stopped", queue.get_nowait())
+                            queue.task_done()
         log.info(
             "Gateway telemetry recorder stopped: flushed_total=%d dropped_total=%d",
             self.flushed_total,
@@ -142,7 +154,6 @@ class TelemetryRecorder:
         response_text: str | None = None,
         status_code: int = 200,
     ) -> None:
-        await self._record_binding(binding, target, error=False)
         record = await self._build_record(
             ctx=ctx,
             binding=binding,
@@ -164,6 +175,7 @@ class TelemetryRecorder:
                     record.seq_id,
                     self._latest_success_step.get(key, 0),
                 )
+        await self._record_binding(binding, target, error=False)
 
     async def enqueue_failure(
         self,
@@ -180,7 +192,6 @@ class TelemetryRecorder:
         request_headers: dict[str, str] | None = None,
         response_text: str | None = None,
     ) -> None:
-        await self._record_binding(binding, target, error=True)
         record = await self._build_record(
             ctx=ctx,
             binding=binding,
@@ -197,16 +208,33 @@ class TelemetryRecorder:
             response_text=response_text,
         )
         await self._enqueue(ctx.telemetry_binding or replace(binding), record)
+        await self._record_binding(binding, target, error=True)
+
+    def has_pending_writes(self, job_id: str | None, session_id: str) -> bool:
+        return (job_id, session_id) in self._pending_sessions
+
+    def _finish_pending(self, binding: GatewaySessionBinding, record: GatewayTelemetryRecord) -> None:
+        key = (record.job_id or binding.job_id, record.session_id)
+        pending = self._pending_sessions[key]
+        pending.count -= 1
+        if pending.count == 0:
+            del self._pending_sessions[key]
+            pending.idle.set()
 
     async def wait_for_session_flush(self, binding: GatewaySessionBinding) -> None:
-        if self._writer_tasks:
+        key = (binding.job_id, binding.session_id)
+        if self._async_writes:
+            # Admission has drained. A cancelled waiter must leave the writer's state intact.
+            pending = self._pending_sessions.get(key)
+            if pending is not None:
+                await pending.idle.wait()
+        elif self._writer_tasks:
             future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
             await self._queue_for_session(binding.session_id).put(
                 _SessionFlushBarrier(binding.session_id, future)
             )
             await future
-        # Reaching a barrier only confirms that preceding writes have finished.
-        if (getattr(binding, "job_id", None), binding.session_id) in self._failed_sessions:
+        if key in self._failed_sessions:
             raise RuntimeError(f"Gateway telemetry lost records for session {binding.session_id}")
 
     async def latest_success_step_id(self, session_id: str, model: str, *, job_id: str | None = None) -> int | None:
@@ -216,6 +244,8 @@ class TelemetryRecorder:
     async def clear_session_cache(self, session_ids: list[str], *, job_id: str | None = None) -> int:
         targets = set(session_ids)
         async with self._lock:
+            if any(self.has_pending_writes(job_id, sid) for sid in targets):
+                raise RuntimeError("Cannot clear a session with pending telemetry writes")
             seq_keys = [key for key in self._seq_by_session_model if key[0] == job_id and key[1] in targets]
             latest_keys = [key for key in self._latest_success_step if key[0] == job_id and key[1] in targets]
             truncated_keys = [key for key in self._truncated_sessions if key[0] == job_id and key[1] in targets]
@@ -246,14 +276,14 @@ class TelemetryRecorder:
         queue = self._queues[writer_index]
         interval_s = max(0.001, self.cfg.telemetry_flush_interval_ms / 1000)
         batch_size = max(1, int(self.cfg.telemetry_batch_size))
-        try:
-            while self._running or not queue.empty():
-                try:
-                    first = await asyncio.wait_for(queue.get(), timeout=interval_s)
-                except asyncio.TimeoutError:
-                    continue
+        while self._running or not queue.empty():
+            try:
+                first = await asyncio.wait_for(queue.get(), timeout=interval_s)
+            except asyncio.TimeoutError:
+                continue
 
-                batch: list[TelemetryQueueItem] = [first]
+            batch: list[TelemetryQueueItem] = [first]
+            try:
                 deadline = asyncio.get_running_loop().time() + interval_s
                 while len(batch) < batch_size:
                     try:
@@ -268,21 +298,21 @@ class TelemetryRecorder:
                     except asyncio.TimeoutError:
                         break
 
-                try:
-                    await self._write_queue_items(batch, writer_index=writer_index)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    log.exception(
-                        "Gateway telemetry batch write failed: writer=%d records=%d",
-                        writer_index,
-                        sum(isinstance(item, tuple) for item in batch),
-                    )
-                finally:
-                    for _ in batch:
-                        queue.task_done()
-        except asyncio.CancelledError:
-            raise
+                await self._write_queue_items(batch, writer_index=writer_index)
+            except asyncio.CancelledError:
+                if self._async_writes:
+                    for item in batch:
+                        await self._drop("writer_cancelled", item)
+                raise
+            except Exception:
+                log.exception(
+                    "Gateway telemetry batch write failed: writer=%d records=%d",
+                    writer_index,
+                    sum(isinstance(item, tuple) for item in batch),
+                )
+            finally:
+                for _ in batch:
+                    queue.task_done()
 
     async def flush_once(self, *, drain_all: bool = False) -> None:
         for writer_index, queue in enumerate(self._queues):
@@ -297,6 +327,11 @@ class TelemetryRecorder:
                 continue
             try:
                 await self._write_queue_items(batch, writer_index=writer_index)
+            except asyncio.CancelledError:
+                if self._async_writes:
+                    for item in batch:
+                        await self._drop("writer_cancelled", item)
+                raise
             finally:
                 for _ in batch:
                     queue.task_done()
@@ -389,8 +424,18 @@ class TelemetryRecorder:
 
         queue = self._queue_for_session(record.session_id)
         item = (binding, record)
+        if self._async_writes:
+            # Reserve before a potentially blocking put. The writer owns it once put returns.
+            key = (record.job_id or binding.job_id, record.session_id)
+            if key not in self._pending_sessions:
+                self._pending_sessions[key] = _SessionPending()
+            self._pending_sessions[key].count += 1
         if self._async_writes and self.cfg.telemetry_mode == "strict":
-            await queue.put(item)
+            try:
+                await queue.put(item)
+            except asyncio.CancelledError:
+                await self._drop("enqueue_cancelled", item)
+                raise
             log.info(
                 "Gateway telemetry submitted: event_type=%s request_id=%s session_id=%s seq_id=%s queued=%d",
                 record.event_type,
@@ -453,11 +498,15 @@ class TelemetryRecorder:
             if records:
                 try:
                     await self._write_batch(records, writer_index=writer_index)
-                    self.flushed_total += len(records)
                 except Exception as exc:
                     error = exc
                     for dropped in records:
                         await self._drop("write_failed", dropped)
+                else:
+                    self.flushed_total += len(records)
+                    if self._async_writes:
+                        for binding, record in records:
+                            self._finish_pending(binding, record)
                 records = []
             if isinstance(item, _SessionFlushBarrier) and not item.future.done():
                 if error is not None and not cloud:
@@ -546,6 +595,8 @@ class TelemetryRecorder:
         async with self._lock:
             if self.cfg.storage_type == "cloud":
                 self._failed_sessions.add((record.job_id or binding.job_id, record.session_id))
+            if self._async_writes:
+                self._finish_pending(binding, record)
             self.dropped_total += 1
             self.dropped_by_reason[reason] += 1
         log.warning("Gateway telemetry dropped record: reason=%s dropped_total=%d", reason, self.dropped_total)
