@@ -255,6 +255,7 @@ def parse_simulation_args(argv: Sequence[str] | None = None) -> argparse.Namespa
     parser.add_argument("--circuit-breaker-failure-rate", type=float, default=0.99)
     parser.add_argument("--circuit-breaker-timeout-rate", type=float, default=0.5)
     parser.add_argument("--circuit-breaker-consecutive-timeouts", type=int, default=5)
+    parser.add_argument("--circuit-breaker-consecutive-empty-inputs", type=int, default=5)
 
     parser.add_argument("--log-dir", type=str, default="logs")
     parser.add_argument("--run-name", type=str, default="")

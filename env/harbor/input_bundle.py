@@ -286,6 +286,8 @@ def download_bundle(
         files = plan.get("files")
         if not isinstance(files, list):
             raise InputBundleError("invalid download object list")
+        if not files:
+            raise InputBundleError("download plan has no input objects")
         objects: dict[str, dict[str, Any]] = {}
         for item in files:
             if not isinstance(item, dict):

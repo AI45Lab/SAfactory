@@ -103,6 +103,7 @@ For the first smoke test, use `env/geo3k/datasets/geo3k_sample.jsonl` in a local
 | Circuit breaker | `--circuit-breaker-failure-rate` | `0.8` | Failure-rate threshold. |
 | Circuit breaker | `--circuit-breaker-timeout-rate` | `0.5` | Timeout-rate threshold. |
 | Circuit breaker | `--circuit-breaker-consecutive-timeouts` | `5` | Consecutive timeout threshold. |
+| Circuit breaker | `--circuit-breaker-consecutive-empty-inputs` | `5` | Consecutive empty S3 task directories before opening. |
 | Logging | `--log-dir` | `logs` | Run log root. |
 | Logging | `--run-name` | empty | Optional run directory prefix. |
 | Logging | `--console-log-level` | `INFO` | Console log level. |

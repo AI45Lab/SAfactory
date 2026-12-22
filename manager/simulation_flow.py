@@ -29,6 +29,7 @@ from .resume_cleanup import (
     cleanup_resume_artifacts,
     select_generated_resume_environments,
 )
+from .rjob_episode_runner import RJobInputPreparer
 from .sandbox_episode_runner import SandboxInputPreparer
 from .simulation_config import (
     build_manager_runtime_config,
@@ -351,6 +352,7 @@ class SimulationFlow:
         self.agent_start_client = AgentStartClient(
             timeout_s=self.cfg.agent_start_timeout_s + self.cfg.agent_start_timeout_grace_s,
             sandbox_input_preparer=SandboxInputPreparer(input_storage) if input_storage else None,
+            rjob_input_preparer=RJobInputPreparer(input_storage) if input_storage else None,
         )
         self.gateway_client = GatewayClient(
             gateway_base_url=self.cfg.gateway_base_url,

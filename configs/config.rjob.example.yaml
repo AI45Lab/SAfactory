@@ -18,3 +18,23 @@ rjob:
   no_packaging: true
   auto_delete_duration: 12h
   submit_concurrency: 1
+
+# Optional: S3 input profiles for Harbor env_params.bundle_source.
+# Needed only for RJob S3 input mode (see env/harbor/example/harbor_config.s3.rjob.example.yaml).
+# Must be at the top level, not inside `rjob:`. Credentials are read from the named
+# environment variables on the launcher and are never written here.
+input_storage:
+  prepare_timeout_s: 900
+  bundle_download_timeout_s: 900
+  max_concurrent_preparations: 4
+  s3_profiles:
+    harbor-demo:
+      endpoint_url: "https://s3.example.com"
+      bucket: "harbor-bundles"
+      prefix: "harbor-delivery"
+      region_name: "us-east-1"
+      addressing_style: "path"
+      access_key_id_env: "HARBOR_S3_ACCESS_KEY_ID"
+      secret_access_key_env: "HARBOR_S3_SECRET_ACCESS_KEY"
+      # RJob queues can be long; keep this >= queue time + bundle_download_timeout_s.
+      url_ttl_s: 21600
