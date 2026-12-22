@@ -1,0 +1,44 @@
+# 一个 job 混跑多个 agent harness（同一交付、同一模型），前提见 env/harbor/README.md §12。
+# start config 用 harbor_claudecode_start.s3.sandbox.yaml，并按 README §12 补上 embedded_files。
+# codex 模板默认 model_name 是 glm-5.3-a3，跑之前改成与其他模板一致的 DeepSeek-V4.1-Flash。
+environments:
+  - env_name: harbor
+    harness: claude-code
+    env_image: registry.h.pjlab.org.cn/ailab-evobox-evobox_cpu/benches:safactory-harbor-runtime-v0.25.0-opencode-mount
+    env_num: 1
+    dataset: ./datasets/cvefactory_v2_s3_smoke2.jsonl
+    dataset_load_mode: eager
+    env_params:
+      task_family: harbor
+      bundle_source: {type: s3, profile: web-exploit-v2}
+      bundle_root: /work/safactory/harbor-bundle
+      image_load_mode: task
+      shared_images_subdir: shared-images
+      profile_subdir: harbor-runtime-profile
+      harbor_bin_on_pythonpath: true
+      harbor_template: /opt/safactory-harbor/templates/harbor_claudecode_job.s3.sandbox.yaml
+      reward_source: runner
+      reward_key: reward
+      timeout_s: 20400
+
+  - env_name: harbor
+    harness: codex
+    env_image: registry.h.pjlab.org.cn/ailab-evobox-evobox_cpu/benches:safactory-harbor-runtime-v0.25.0-opencode-mount
+    env_num: 1
+    dataset: ./datasets/cvefactory_v2_s3_smoke2.jsonl
+    dataset_load_mode: eager
+    env_params:
+      task_family: harbor
+      bundle_source: {type: s3, profile: web-exploit-v2}
+      bundle_root: /work/safactory/harbor-bundle
+      image_load_mode: task
+      shared_images_subdir: shared-images
+      profile_subdir: harbor-runtime-profile
+      harbor_bin_on_pythonpath: true
+      harbor_template: /opt/safactory-harbor/templates/harbor_codex_job.s3.sandbox.yaml
+      reward_source: runner
+      reward_key: reward
+      timeout_s: 20400
+
+  # opencode：复制上面一块，harness 改成 opencode、harbor_template 改成 harbor_opencode_job.s3.sandbox.yaml。
+  # 它的 model_name 带 pjlab/ 前缀，先单跑确认轨迹行 llm_model 与 --llm-model 一致再混进来。

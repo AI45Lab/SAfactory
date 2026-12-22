@@ -865,6 +865,7 @@ class CloudStrategy(StorageStrategy):
             sub_job_id=row.get("sub_job_id") or job_id,
             job_name=job_id,
             group_id=row.get("group_id") or None,
+            harness=row.get("harness") or None,
             weight_version=0,
             created_at=int(row.get("created_at") or time.time()),
             step_reward=float(row.get("step_reward") or 0.0),
