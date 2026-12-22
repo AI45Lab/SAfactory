@@ -82,10 +82,12 @@ flatten 都由脚本处理）。runner 只把它们接到本 episode 的 dockerd
 | 参数 | 说明 |
 | --- | --- |
 | `bundle_root` | 自描述 bundle 的绝对路径（必填） |
+| `bundle_source` | 仅 S3 输入模式：`{type: s3, profile: <name>}`，`profile` 指向 `--rjob-config` 顶层 `input_storage.s3_profiles` 下的名字；launcher 在提交前按 `<profile.prefix>/<task_id>/` 列出对象并生成下载计划，RJob 容器先执行 `input_bundle.py` 下载再运行 runner，见 §2 与 `example/harbor_config.s3.rjob.example.yaml` |
 | `dataset.task_id` | 本 episode 的任务身份，用于拼出 task 目录（必填，单个安全路径段） |
 | `profile_subdir` | task 目录下的 profile 子目录，默认 `harbor-runtime-profile` |
-| `shared_images_subdir` | 共享镜像归档子目录，默认 `_runtime`（部分 bundle 用 `shared-images`）；仅 legacy 模式使用 |
-| `image_load_mode` | `legacy`（默认，两个 loader）或 `task`（只调用 `bin/load_image.py`），见 §3 |
+| `shared_images_subdir` | 共享镜像归档子目录，默认 `_runtime`（部分 bundle 用 `shared-images`）；仅 legacy 模式使用；S3 输入模式下必须为 `shared-images` |
+| `image_load_mode` | `legacy`（默认，两个 loader）或 `task`（只调用 `bin/load_image.py`），见 §3；S3 输入模式下必须为 `task`，launcher 会校验 |
+| `harbor_bin_on_pythonpath` | 为真时 runner 把 Harbor 进程的 `PYTHONPATH` 设为 `<bundle_root>/bin`（bundle 内的自定义 verifier 模块），默认 `false` |
 | `runtime_env` | 透传给 Harbor 进程的公开环境变量；禁止覆盖模型凭据、`PATH`/`HOME`/`BASH_ENV`/`ENV`，以及 `DOCKER_`/`SAFACTORY_`/`LD_`/`PYTHON` 前缀；`HARBOR_*` 允许 |
 | `harbor_template` | Harbor job 模板的绝对路径；缺省时按 `SAFACTORY_HARBOR_TEMPLATE` → `runner.py` 同级 `templates/harbor_template.yaml` → `/opt/safactory-harbor/templates/harbor_template.yaml` 查找 |
 | `use_opencode_offline` | 为真且未设置 `harbor_template` 时，使用 `runner.py` 同级的 `templates/harbor_config.opencode-offline.yaml`，见 [OPENCODE_OFFLINE.md](OPENCODE_OFFLINE.md) |

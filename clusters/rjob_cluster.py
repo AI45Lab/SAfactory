@@ -742,7 +742,8 @@ class RJobClusterBackend(ClusterBackend):
             lines.append("PY")
 
         if command_prefix:
-            lines.append(f"/bin/sh -c {shlex.quote(command_prefix)} && exec {run_command}")
+            lines.append(f"/bin/sh -c {shlex.quote(command_prefix)} || exit $?")
+            lines.append(f"exec /bin/sh -c {shlex.quote(run_command)}")
         else:
             lines.append(f"exec {run_command}")
         return "\n".join(lines)
