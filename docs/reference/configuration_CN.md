@@ -168,6 +168,8 @@ environments:
 - 注入 config path、dataset path、dataset name 和 load mode 等内部元数据。
 - 基于 `env_name`、展开后的配置序号（每条 dataset 记录一个）和 task index 生成确定性的
   `group_id`，不同 `environments` 条目的记录不会同组；同一记录的 `env_num` 副本共用一组。
+- 使用 `--repeat-dataset-sequence` 时，跨所有 environment block 按 replica 轮次排序，而不是
+  在一个 block 内排完所有副本后再处理下一个 block。
 
 ## Agent Start Config YAML
 

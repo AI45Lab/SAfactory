@@ -169,6 +169,8 @@ For each dataset item, Safactory sets:
 - a deterministic `group_id` based on `env_name`, the expanded config index
   (one per dataset row), and task index, so rows from different `environments`
   entries never share a group; `env_num` replicas of a row do.
+- with `--repeat-dataset-sequence`, rows ordered by replica round across all environment blocks,
+  rather than exhausting all replicas of one block before starting the next block.
 
 ## Agent Start Config YAML
 

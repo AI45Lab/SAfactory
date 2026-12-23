@@ -464,3 +464,6 @@ start config 用 `example/harbor_claudecode_start.s3.sandbox.yaml`，在 `sandbo
 每块再写 `harness: <agents[0].name>`，该值会写进云存储轨迹行的 `harness` 列（SQLite 不落这一列），
 可用 `WHERE harness = 'codex'` 区分；不写为 NULL。`tags` 和 SDK 统计看板仍按 `job_id` 计算。
 完整示例：[example/harbor_mixed_agents_config.s3.sandbox.yaml](example/harbor_mixed_agents_config.s3.sandbox.yaml)。
+
+`--repeat-dataset-sequence` 按整个展开后的配置列表分轮：先排所有 block 的第 1 个 replica，再排
+第 2 个，避免在一个 block 内过早调度后续副本。不同 harness block 的早停组仍相互独立。

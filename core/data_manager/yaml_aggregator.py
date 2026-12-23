@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Union
 
 from core.runtime_metadata import SAFACTORY_INTERNAL_ENV_KEY
 
-from .load_yaml import DATASET_BLOCK_END, load_yaml_configs
+from .load_yaml import load_yaml_configs
 
 log = logging.getLogger("yaml_aggregator")
 
@@ -279,7 +279,6 @@ def _expand_environment_rows(
                 "image": str(image),
                 "group_id": group_id,
             })
-        if repeat_dataset_sequence and (config.get(DATASET_BLOCK_END) or index == len(yaml_configs)):
-            rows.extend(chain.from_iterable(replica_rounds.values()))
-            replica_rounds.clear()
+    if repeat_dataset_sequence:
+        rows.extend(chain.from_iterable(replica_rounds.values()))
     return rows

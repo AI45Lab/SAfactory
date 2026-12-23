@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from clusters.sandbox_cluster import RuntimeConfigurationError, _resolve_harbor_volumes
-from core.data_manager.load_yaml import load_yaml_configs
+from core.data_manager.load_yaml import DATASET_BLOCK_END, load_yaml_configs
 from core.data_manager.manager import DataManager
 from core.data_manager.strategy import cloud_strategy_impl as cloud
 from core.data_manager.yaml_aggregator import _expand_environment_rows
@@ -65,6 +65,17 @@ def _harness_configs(tmp_path):
 def test_group_id_separates_blocks_and_is_shared_by_replicas():
     rows = _expand_environment_rows("job", [_block(1, env_num=2), _block(1)])
     assert rows[0]["group_id"] == rows[1]["group_id"] != rows[2]["group_id"]
+
+
+def test_repeat_dataset_sequence_spans_all_blocks_before_next_replica():
+    configs = [_block(1, env_num=3), _block(2, env_num=3), _block(1, env_num=3), _block(2, env_num=3)]
+    configs[1][DATASET_BLOCK_END] = True
+    configs[3][DATASET_BLOCK_END] = True
+    sequential = _expand_environment_rows("job", configs)
+    first_replica_groups = [row["group_id"] for row in sequential[::3]]
+    rows = _expand_environment_rows("job", configs, repeat_dataset_sequence=True)
+
+    assert [row["group_id"] for row in rows] == first_replica_groups * 3
 
 
 @pytest.mark.parametrize(("overrides", "expected"), [
