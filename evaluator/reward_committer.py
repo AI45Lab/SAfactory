@@ -320,9 +320,23 @@ class RewardCommitter:
         confirmed = []
         for (job_id, sub_job_id), group in groups.items():
             try:
-                # Partial upsert ignores missing rows. Its return value is the input IDs.
-                await self.data_manager.patch_session_step_rows(group)
-                confirmed.extend(await self._verify_cloud_reward_batch(job_id, sub_job_id, group))
+                # Gateway appends independently. Refresh this partition in the writer
+                # just before patching, including on retries after a queue wait.
+                rows = await self.data_manager.list_session_steps_by_record_ids(
+                    job_id=job_id,
+                    sub_job_id=sub_job_id,
+                    record_ids=[patch["record_id"] for patch in group],
+                    columns=["record_id"],
+                    checkout_latest=True,
+                )
+                visible = {row["record_id"] for row in rows}
+                ready = [patch for patch in group if patch["record_id"] in visible]
+                # Missing IDs stay unconfirmed for the existing per-request retry.
+                if not ready:
+                    continue
+                # Partial upsert returns input IDs even if a row was not updated.
+                await self.data_manager.patch_session_step_rows(ready)
+                confirmed.extend(await self._verify_cloud_reward_batch(job_id, sub_job_id, ready))
             except Exception:
                 log.exception(
                     "EVAL REWARD batch failed: job=%s shard=%s rows=%d", job_id, sub_job_id, len(group),
