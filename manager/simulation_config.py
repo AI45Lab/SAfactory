@@ -531,11 +531,6 @@ def load_simulation_run_config(args: Any) -> SimulationRunConfig:
             default=120.0,
             minimum=1.0,
         ),
-        gateway_close_retries=_int_at_least(
-            getattr(args, "gateway_close_retries", 1),
-            default=1,
-            minimum=0,
-        ),
         gateway_close_retry_backoff_s=_float_at_least(
             getattr(args, "gateway_close_retry_backoff_s", 10.0),
             default=10.0,

@@ -99,12 +99,11 @@ class RewardCommitter:
             },
         )
         log.info(
-            "EVAL REWARD commit start: session=%s score=%.4f status=%s storage=%s db=%s",
+            "EVAL REWARD commit start: session=%s score=%.4f status=%s storage=%s",
             session_id,
             eval_result.normalized_score_10,
             eval_result.status,
             self.storage_type,
-            None,
         )
         try:
             init = getattr(self.data_manager, "init", None)

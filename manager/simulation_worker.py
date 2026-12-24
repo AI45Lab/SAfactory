@@ -318,7 +318,6 @@ class SimulationWorkerGroup:
                 )
                 with trace.span("agent_rollout"):
                     result = await self._run_one_episode(lease, session, request, worker_id)
-                metrics = result.metrics if isinstance(result.metrics, dict) else {}
                 self._normalize_timeout_status(result)
                 trace.update_context(
                     rollout_status=result.status,

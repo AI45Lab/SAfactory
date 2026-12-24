@@ -20,13 +20,11 @@ class GatewayClient:
         job_id: str,
         timeout_s: float = 10.0,
         close_timeout_s: float = 120.0,
-        close_retries: int = 1,
         retry_backoff_s: float = 10.0,
     ) -> None:
         self.gateway_base_url = job_sessions_url(gateway_base_url, job_id)
         self.timeout_s = timeout_s
         self.close_timeout_s = close_timeout_s
-        self.close_retries = max(0, int(close_retries))
         self.retry_backoff_s = max(0.0, float(retry_backoff_s))
         self._client = httpx.AsyncClient(timeout=self.timeout_s)
 
@@ -125,33 +123,6 @@ class GatewayClient:
 
     async def aclose(self) -> None:
         await self._client.aclose()
-
-    async def wait_telemetry_flush(
-        self,
-        session_id: str,
-        *,
-        timeout_s: float = 10.0,
-        poll_interval_s: float = 0.2,
-    ) -> None:
-        deadline = asyncio.get_running_loop().time() + timeout_s
-        while True:
-            try:
-                status = await self.get_session_status(session_id)
-            except httpx.HTTPError as exc:
-                if asyncio.get_running_loop().time() >= deadline:
-                    log.warning(
-                        "Gateway telemetry flush status check failed after timeout: session_id=%s error=%s",
-                        session_id,
-                        exc,
-                    )
-                    return
-                await asyncio.sleep(poll_interval_s)
-                continue
-            if status is None or status.get("status") == "closed":
-                return
-            if asyncio.get_running_loop().time() >= deadline:
-                return
-            await asyncio.sleep(poll_interval_s)
 
     async def _sleep_before_retry(
         self,

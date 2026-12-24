@@ -358,7 +358,6 @@ class SimulationFlow:
             gateway_base_url=self.cfg.gateway_base_url,
             job_id=self.cfg.job_id,
             close_timeout_s=self.cfg.gateway_close_timeout_s,
-            close_retries=self.cfg.gateway_close_retries,
             retry_backoff_s=self.cfg.gateway_close_retry_backoff_s,
         )
         self.reward_committer = RewardCommitter(
