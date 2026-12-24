@@ -147,6 +147,15 @@ def parse_simulation_args(argv: Sequence[str] | None = None) -> argparse.Namespa
         help="Maximum time for one scheduler DB fetch before stopping new row scheduling.",
     )
     parser.add_argument(
+        "--row-prefetch-batch-size",
+        type=int,
+        default=200,
+        help=(
+            "Rows fetched per scheduler DB read-ahead batch, independent of --pool-size. "
+            "Smaller values shorten the window in which already-finished rows are still dispatched."
+        ),
+    )
+    parser.add_argument(
         "--gateway-close-timeout-s",
         type=float,
         default=120.0,
@@ -226,7 +235,11 @@ def parse_simulation_args(argv: Sequence[str] | None = None) -> argparse.Namespa
     parser.add_argument(
         "--repeat-dataset-sequence",
         action="store_true",
-        help="Generate all rows of each dataset once per replica within each epoch.",
+        help=(
+            "Replica-major ordering: run one full pass over every dataset block "
+            "before the next pass, so an early success can skip the remaining "
+            "attempts of a task instead of running them concurrently."
+        ),
     )
     parser.add_argument(
         "--stop-after-success-score",
