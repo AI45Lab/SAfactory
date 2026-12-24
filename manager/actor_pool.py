@@ -32,10 +32,12 @@ class RuntimeAgentPool:
         startup_concurrency: int,
         row_wait_timeout_s: float = 60.0,
         row_fetch_timeout_s: float = 30.0,
+        row_prefetch_batch_size: int = 200,
     ) -> None:
         self._repo = repo
         self._allocator = allocator
         self._pool_size = max(0, int(pool_size))
+        self._row_prefetch_batch_size = max(1, int(row_prefetch_batch_size or 200))
         self._fill_sem = asyncio.Semaphore(max(1, int(startup_concurrency or 1)))
         self._row_wait_timeout_s = max(1.0, float(row_wait_timeout_s or 60.0))
         self._row_fetch_timeout_s = max(1.0, float(row_fetch_timeout_s or 30.0))
@@ -52,7 +54,9 @@ class RuntimeAgentPool:
         self._allocation_error: Optional[RuntimeConfigurationError] = None
 
     def _repo_fetch_batch_size(self, requested: int = 1) -> int:
-        return max(1, self._pool_size, int(requested))
+        # A single refill should not read ahead by the whole pool: rows already
+        # buffered here are dispatched without re-checking ``finished``.
+        return max(1, self._row_prefetch_batch_size, int(requested))
 
     def stop_scheduling(self) -> None:
         """Stop new allocations while letting published leases finish."""

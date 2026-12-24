@@ -48,6 +48,9 @@ class AgentPoolManager:
             raise ValueError(f"Unsupported runtime workflow mode: {self._mode!r}")
         self._row_wait_timeout_s = float(self.cfg.get("row_wait_timeout_s", 60.0) or 60.0)
         self._row_fetch_timeout_s = float(self.cfg.get("row_fetch_timeout_s", 30.0) or 30.0)
+        self._row_prefetch_batch_size = max(
+            1, int(self.cfg.get("row_prefetch_batch_size", 200) or 200)
+        )
 
         cluster_cfg: Dict = dict(self.cfg.get("cluster", {}) or {})
         if self._mode == "sandbox":
@@ -62,6 +65,7 @@ class AgentPoolManager:
             startup_concurrency=startup_concurrency,
             row_wait_timeout_s=self._row_wait_timeout_s,
             row_fetch_timeout_s=self._row_fetch_timeout_s,
+            row_prefetch_batch_size=self._row_prefetch_batch_size,
         )
         self._state_lock = asyncio.Lock()
         self._initialized = False

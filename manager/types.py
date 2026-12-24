@@ -62,6 +62,7 @@ class SimulationRunConfig:
     container_refill_timeout_s: float = 300.0
     row_wait_timeout_s: float = 60.0
     row_fetch_timeout_s: float = 30.0
+    row_prefetch_batch_size: int = 200
     gateway_close_timeout_s: float = 120.0
     gateway_close_retries: int = 1
     gateway_close_retry_backoff_s: float = 10.0

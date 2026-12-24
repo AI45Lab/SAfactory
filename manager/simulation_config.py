@@ -471,6 +471,15 @@ def load_simulation_run_config(args: Any) -> SimulationRunConfig:
             raise ValueError("--stop-after-success-score requires --storage-type cloud")
         if not 0 <= stop_after_success_score <= 10:
             raise ValueError("--stop-after-success-score must be a finite number between 0 and 10")
+    row_prefetch_batch_size = getattr(args, "row_prefetch_batch_size", 200)
+    if row_prefetch_batch_size is None:
+        row_prefetch_batch_size = 200
+    try:
+        row_prefetch_batch_size = int(row_prefetch_batch_size)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("--row-prefetch-batch-size must be a positive integer") from exc
+    if row_prefetch_batch_size < 1:
+        raise ValueError("--row-prefetch-batch-size must be a positive integer")
     db_url = _db_url_for_storage(storage_type, getattr(args, "db_path", None))
     _validate_storage_db_url(storage_type, db_url)
 
@@ -516,6 +525,7 @@ def load_simulation_run_config(args: Any) -> SimulationRunConfig:
             default=30.0,
             minimum=1.0,
         ),
+        row_prefetch_batch_size=row_prefetch_batch_size,
         gateway_close_timeout_s=_float_at_least(
             getattr(args, "gateway_close_timeout_s", 120.0),
             default=120.0,
@@ -702,6 +712,7 @@ def build_manager_runtime_config(cfg: SimulationRunConfig) -> Dict[str, Any]:
         "pool_size": int(cfg.warm_pool_size),
         "row_wait_timeout_s": float(cfg.row_wait_timeout_s),
         "row_fetch_timeout_s": float(cfg.row_fetch_timeout_s),
+        "row_prefetch_batch_size": int(cfg.row_prefetch_batch_size),
         "database": database_cfg,
         "cluster": {
             "gateway_base_url": cfg.gateway_base_url,
