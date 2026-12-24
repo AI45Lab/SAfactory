@@ -114,10 +114,6 @@ class DataManager:
         """Clear backend-local environment cache entries."""
         return await self._strategy.clear_environment_cache(env_ids, job_id=job_id)
 
-    async def clear_session_cache(self, session_ids: List[str], *, job_id: Optional[str] = None) -> int:
-        """Clear backend-local session caches without changing persisted rows."""
-        return await self._strategy.clear_session_cache(session_ids, job_id=job_id)
-
     async def mark_environment_finished(self, env_id: str, *, is_successed: Optional[bool] = None) -> int:
         """Mark one environment completed, including an evaluated result when supplied."""
         updates = {"finished": True}
@@ -415,13 +411,6 @@ class DataManager:
             normalized.append(item)
         return await self._strategy.patch_session_step_rows(normalized)
 
-    async def mark_records_completed(self, record_ids: List[str]) -> int:
-        """Compatibility wrapper for exact-ID lifecycle updates."""
-        return await self.update_session_step_rows(
-            record_ids=record_ids,
-            updates={"is_session_completed": True, "is_terminal": True},
-        )
-
     async def list_session_steps(
         self,
         session_id: str,
@@ -478,107 +467,6 @@ class DataManager:
             columns=tuple(columns),
             checkout_latest=checkout_latest,
         ))
-
-    async def update_session_step_rows(
-        self,
-        *,
-        updates: Dict[str, Any],
-        job_id: Optional[str] = None,
-        session_id: Optional[str] = None,
-        session_ids: Optional[List[str]] = None,
-        record_id: Optional[str] = None,
-        record_ids: Optional[List[str]] = None,
-        step_id: Optional[int] = None,
-        llm_model: Optional[str] = None,
-    ) -> int:
-        """Update rows using explicit caller-owned selection and values."""
-        return await self._strategy.update_session_step_rows(
-            SessionStepQuery(
-                job_id=job_id,
-                session_id=session_id,
-                session_ids=tuple(session_ids or ()),
-                record_id=record_id,
-                record_ids=tuple(record_ids or ()),
-                step_id=step_id,
-                llm_model=llm_model,
-            ),
-            dict(updates),
-        )
-
-    async def update_session_step(
-        self,
-        session_id: str,
-        step_id: int,
-        updates: Dict[str, Any],
-    ) -> int:
-        """
-        Update one session step by session_id and step_id.
-
-        Returns the number of matched records.
-        """
-        return await self._strategy.update_session_step_rows(
-            SessionStepQuery(
-                job_id=self.job_id or None,
-                session_id=session_id,
-                step_id=step_id,
-            ),
-            dict(updates),
-        )
-
-    async def patch_session_environment(
-        self,
-        session_id: str,
-        *,
-        job_id: str,
-        env_name: str,
-        group_id: Optional[str] = None,
-    ) -> int:
-        """Patch persisted session rows after environment metadata is known."""
-        updates: Dict[str, Any] = {"job_id": job_id, "env_name": env_name}
-        if group_id is not None:
-            updates["group_id"] = group_id
-        return await self._strategy.update_session_step_rows(
-            SessionStepQuery(session_id=session_id),
-            updates,
-        )
-
-    async def mark_latest_session_completed(
-        self,
-        session_id: str,
-        llm_model: Optional[str] = None,
-        *,
-        is_session_completed: bool = True,
-        is_terminal: Optional[bool] = None,
-    ) -> int:
-        """
-        Set the completion state of the latest persisted trajectory row.
-        When llm_model is provided, only rows for that model are considered.
-        is_terminal can seal a row before evaluator completion.
-
-        Returns the number of updated records.
-        """
-        rows = await self.list_session_steps(session_id, checkout_latest=True)
-        if llm_model:
-            rows = [row for row in rows if row.get("llm_model") == llm_model]
-        if not rows:
-            return 0
-        latest = max(rows, key=lambda row: (
-            int(row.get("step_id") or 0),
-            str(row.get("created_at") or ""),
-            str(row.get("record_id") or row.get("id") or ""),
-        ))
-        completed = bool(is_session_completed)
-        updates: Dict[str, Any] = {
-            "is_session_completed": completed,
-            "is_terminal": completed if is_terminal is None else bool(is_terminal),
-        }
-        if not completed:
-            updates.update(step_reward=0.0, reward=None)
-        return await self.update_session_step_rows(
-            job_id=str(latest.get("job_id") or "") or None,
-            record_id=str(latest.get("record_id") or latest.get("id")),
-            updates=updates,
-        )
 
     async def close(self) -> None:
         """Close the storage strategy"""

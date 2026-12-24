@@ -367,16 +367,11 @@ class SimulationFlow:
             gateway_client=self.gateway_client,
             llm_model=self.cfg.llm_model,
         )
-        # Native runner rewards still use the environment's rule evaluator when
-        # general evaluation is disabled. Workers decide per lease whether to run it.
         self.evaluation_service = build_evaluation_service(
             trajectory_reader=None,
             max_concurrency=self.cfg.max_workers or self.cfg.warm_pool_size,
         )
-        if self.cfg.evaluation_enabled:
-            log.info("EVAL FLOW enabled: rule evaluator only")
-        else:
-            log.debug("EVAL FLOW disabled except for explicitly requested native runner rewards")
+        log.info("EVAL FLOW enabled: rule evaluator only")
         self.worker_group = SimulationWorkerGroup(
             lease_pool=self.lease_pool,
             data_manager=self.data_manager,

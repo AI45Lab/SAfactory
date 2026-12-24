@@ -73,7 +73,7 @@ LLM 输出官方函数级 JSON：`[{"id": "vul_*", "patch": "..."}]`。Runner
 
 ### Environment 输出
 
-Runner 返回补丁和生成阶段 metrics。启用 `--enable-evaluation` 后，
+Runner 返回补丁和生成阶段 metrics。随后，
 `rule_evaluator.py` 调用官方 evaluator：PoC 与单测均通过时
 `raw_score=1`、SAfactory 标准化 reward 为 `10`，否则均为 `0`。该结果直接
 写入当前 trajectory，不再导出补丁或执行批量回写。

@@ -602,7 +602,6 @@ def load_simulation_run_config(args: Any) -> SimulationRunConfig:
         repeat_dataset_sequence=bool(getattr(args, "repeat_dataset_sequence", False)),
         sub_job_size=sub_job_size,
         stop_after_success_score=stop_after_success_score,
-        evaluation_enabled=bool(args.evaluation_enabled),
         circuit_breaker_enabled=bool(getattr(args, "circuit_breaker", True)),
         circuit_breaker_window=_int_at_least(getattr(args, "circuit_breaker_window", 50), default=50, minimum=1),
         circuit_breaker_min_samples=_int_at_least(

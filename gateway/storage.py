@@ -198,9 +198,7 @@ class GatewayStorage:
             raise
 
     async def clear_session_cache(self, session_ids: list[str], *, job_id: str) -> int:
-        removed = await self.data_manager.clear_environment_cache(session_ids, job_id=job_id)
-        removed += await self.data_manager.clear_session_cache(session_ids, job_id=job_id)
-        return removed
+        return await self.data_manager.clear_environment_cache(session_ids, job_id=job_id)
 
     async def close(self) -> None:
         log.info("Gateway storage close begin")

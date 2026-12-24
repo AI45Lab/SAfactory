@@ -110,7 +110,7 @@ def parse_simulation_args(argv: Sequence[str] | None = None) -> argparse.Namespa
         action=argparse.BooleanOptionalAction,
         default=True,
         help=(
-            "Whether to remove rollout Docker containers after evaluation or rollout finishes. "
+            "Whether to remove rollout Docker containers when the episode finishes. "
             "Use --no-cleanup-docker-container to keep containers for debugging."
         ),
     )
@@ -245,11 +245,8 @@ def parse_simulation_args(argv: Sequence[str] | None = None) -> argparse.Namespa
         "--enable-evaluation",
         dest="evaluation_enabled",
         action="store_true",
-        default=False,
-        help=(
-            "Enable evaluator flow after rollout. When disabled, rollout containers are released immediately "
-            "after rollout according to --cleanup-docker-container."
-        ),
+        default=True,
+        help="Rule evaluation always runs after rollout. Accepted for compatibility.",
     )
     parser.add_argument(
         "--circuit-breaker",

@@ -221,15 +221,14 @@ class SimulationLeasePool:
         self,
         lease: SimulationAgentLease,
         result: Optional[SimulationStartResult] = None,
-        reusable: Optional[bool] = None,
+        reusable: bool = False,
     ) -> None:
         old_key = (str(lease.agent_name), str(lease.agent_id))
         entered_refill = await self._enter_refill_if_open()
         if not entered_refill:
             log.debug("done(): pool is closing; release without refill for agent=%s id=%s", lease.agent_name, lease.agent_id)
             try:
-                succeeded = bool(reusable) if reusable is not None else result is not None and result.status == "succeeded"
-                await self.mgr.close_and_refill(lease.agent_name, lease.agent_id, succeeded=succeeded)
+                await self.mgr.close_and_refill(lease.agent_name, lease.agent_id, succeeded=reusable)
             finally:
                 await self._finish_without_replacement(old_key)
             return
@@ -239,12 +238,13 @@ class SimulationLeasePool:
         try:
             await self._runtime.begin_refill(old_key)
             refill_started = True
-            refill_settled = await self._close_and_refill(lease, old_key, result, reusable)
+            refill_settled = await self._close_and_refill(lease, old_key, reusable)
             if not refill_settled:
                 log.warning(
-                    "done(): close/refill did not complete for %s/%s; dropping lease from local pool",
+                    "done(): close/refill did not complete for %s/%s (episode=%s); dropping lease from local pool",
                     lease.agent_name,
                     lease.agent_id,
+                    result.status if result is not None else "unknown",
                 )
         finally:
             if refill_started and not refill_settled:
@@ -335,12 +335,10 @@ class SimulationLeasePool:
         self,
         lease: SimulationAgentLease,
         old_key: Tuple[str, str],
-        result: Optional[SimulationStartResult],
-        reusable: Optional[bool],
+        reusable: bool,
     ) -> bool:
-        succeeded = bool(reusable) if reusable is not None else result is not None and result.status == "succeeded"
         refill_task = asyncio.create_task(
-            self.mgr.close_and_refill(lease.agent_name, lease.agent_id, succeeded=succeeded),
+            self.mgr.close_and_refill(lease.agent_name, lease.agent_id, succeeded=reusable),
             name=f"simulation-refill-{lease.agent_name}-{lease.agent_id}",
         )
         try:

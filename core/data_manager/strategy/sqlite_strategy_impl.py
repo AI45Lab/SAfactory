@@ -554,38 +554,6 @@ class SqliteStrategy(StorageStrategy):
             return values
         return [self._session_step_to_dict(row) for row in await rows]
 
-    async def update_session_step_rows(
-        self,
-        query: SessionStepQuery,
-        updates: Dict[str, Any],
-    ) -> int:
-        await self.init()
-        normalized = self._normalize_session_step_updates(updates)
-        if not normalized:
-            return 0
-        if self._write_buffer:
-            await self._write_buffer.flush_model(SessionStep, operation="create")
-        rows = SessionStep.all()
-        if query.job_id:
-            rows = rows.filter(job_id=query.job_id)
-        if query.session_id:
-            rows = rows.filter(session_id=query.session_id)
-        if query.session_ids:
-            rows = rows.filter(session_id__in=query.session_ids)
-        if query.record_id:
-            rows = rows.filter(record_id=query.record_id)
-        if query.record_ids:
-            rows = rows.filter(record_id__in=query.record_ids)
-        if query.step_id is not None:
-            rows = rows.filter(step_id=query.step_id)
-        if query.llm_model:
-            rows = rows.filter(llm_model=query.llm_model)
-        if query.is_terminal is not None:
-            rows = rows.filter(is_terminal=query.is_terminal)
-        if query.is_trainable is not None:
-            rows = rows.filter(is_trainable=query.is_trainable)
-        return await rows.update(**normalized)
-
     def _normalize_session_step_updates(self, updates: Dict[str, Any]) -> Dict[str, Any]:
         if not updates:
             return {}
