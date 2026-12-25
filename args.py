@@ -39,19 +39,14 @@ def parse_simulation_args(argv: Sequence[str] | None = None) -> argparse.Namespa
         "--rebuild-table",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help=(
-            "Delete this job's environment and landing rows before rebuilding. "
-            "Cloud mode requires exact deletion confirmation and explicit "
-            "production acknowledgement."
-        ),
+        help="Delete this job's environment and landing rows before rebuilding.",
     )
     parser.add_argument(
         "--resume",
         action="store_true",
         help=(
-            "Continue a job and skip finished environments. Before continuing, "
-            "all landing rows for unfinished sessions are deleted; Cloud mode "
-            "requires the same destructive-operation safeguards as rebuild."
+            "Resume the specified --job-id, skipping finished environments and "
+            "deleting stale landing rows for unfinished sessions."
         ),
     )
     parser.add_argument(
@@ -60,21 +55,6 @@ def parse_simulation_args(argv: Sequence[str] | None = None) -> argparse.Namespa
         help=(
             "Launcher-visible results root required by RJob resume cleanup. "
             "Only <root>/<job_id>/<session_id> directories are removed."
-        ),
-    )
-    parser.add_argument(
-        "--confirm-cloud-delete-job-id",
-        default="",
-        help=(
-            "Exact job_id confirmation required before Cloud resume/rebuild may "
-            "delete landing rows"
-        ),
-    )
-    parser.add_argument(
-        "--confirm-production",
-        action="store_true",
-        help=(
-            "Acknowledge that the resolved Cloud landing target is production."
         ),
     )
     parser.add_argument("--disable-buffer", dest="enable_buffer", action="store_false", default=True)
