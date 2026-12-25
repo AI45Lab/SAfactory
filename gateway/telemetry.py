@@ -56,7 +56,7 @@ class TelemetryRecorder:
     def __init__(self, cfg: GatewayConfig, storage: GatewayStorage):
         self.cfg = cfg
         self.storage = storage
-        self._async_writes = bool(cfg.storage_type == "cloud" and cfg.telemetry_async_cloud_writes)
+        self._async_writes = bool(cfg.telemetry_async_cloud_writes)
         writer_count = int(cfg.telemetry_writer_count) if self._async_writes else 1
         queue_capacity = max(writer_count, int(cfg.max_queue_size))
         base_capacity, extra = divmod(queue_capacity, writer_count)
@@ -386,8 +386,7 @@ class TelemetryRecorder:
             try:
                 await self._write_record(binding, record)
             except Exception:
-                if self.cfg.storage_type == "cloud":
-                    await self._drop("write_failed", (binding, record))
+                await self._drop("write_failed", (binding, record))
                 raise
             self.flushed_total += 1
             log.info(
@@ -460,17 +459,13 @@ class TelemetryRecorder:
         writer_index: int,
     ) -> None:
         records: list[tuple[GatewaySessionBinding, GatewayTelemetryRecord]] = []
-        cloud = self.cfg.storage_type == "cloud"
         error = None
         # A barrier divides independent writes. Attribute loss only to the
         # failed write, and continue draining other sessions on this writer.
         for item in (*items, None):
             if isinstance(item, tuple):
-                if error is not None and not cloud:
-                    await self._drop("write_failed", item)
-                    continue
                 records.append(item)
-                if self._async_writes or not cloud:
+                if self._async_writes:
                     continue
             if records:
                 try:
@@ -486,10 +481,7 @@ class TelemetryRecorder:
                             self._finish_pending(binding, record)
                 records = []
             if isinstance(item, _SessionFlushBarrier) and not item.future.done():
-                if error is not None and not cloud:
-                    item.future.set_exception(error)
-                else:
-                    item.future.set_result(None)
+                item.future.set_result(None)
         if error is not None:
             raise error
 
@@ -570,8 +562,7 @@ class TelemetryRecorder:
             return
         binding, record = item
         async with self._lock:
-            if self.cfg.storage_type == "cloud":
-                self._failed_sessions.add((record.job_id or binding.job_id, record.session_id))
+            self._failed_sessions.add((record.job_id or binding.job_id, record.session_id))
             if self._async_writes:
                 self._finish_pending(binding, record)
             self.dropped_total += 1

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import uuid
 from collections import defaultdict
@@ -35,22 +34,18 @@ class RewardCommitter:
     def __init__(
         self,
         *,
-        db_url: str,
-        storage_type: str = "sqlite",
-        data_manager: Any | None = None,
+        data_manager: DataManager,
+        storage_type: str = "cloud",
         gateway_client: Any | None = None,
         llm_model: str = "",
         db_read_retries: int = 3,
         db_buffer_interval_s: float = 10.0,
     ) -> None:
-        self.storage_type = str(storage_type or "sqlite").strip().lower()
-        if self.storage_type not in {"sqlite", "cloud"}:
+        self.storage_type = str(storage_type or "cloud").strip().lower()
+        if self.storage_type != "cloud":
             raise ValueError(f"RewardCommitter does not support storage type {storage_type!r}")
-        self._owns_data_manager = data_manager is None
         if data_manager is None:
-            if self.storage_type == "cloud":
-                raise ValueError("RewardCommitter cloud mode requires a data manager")
-            data_manager = DataManager(job_id="", storage_type="sqlite", db_url=db_url)
+            raise ValueError("RewardCommitter requires a data manager")
         self.data_manager = data_manager
         self.gateway_client = gateway_client
         self.llm_model = str(llm_model or "")
@@ -58,7 +53,7 @@ class RewardCommitter:
         self.db_buffer_interval_s = max(0.0, float(db_buffer_interval_s))
         self._tail_reads = asyncio.Semaphore(2)
         self._reward_batcher = None
-        if self.storage_type == "cloud" and self.gateway_client is not None:
+        if self.gateway_client is not None:
             self._reward_batcher = SessionStepUpsertBatcher(
                 self._flush_cloud_reward_patches,
                 batch_size=32,
@@ -125,9 +120,6 @@ class RewardCommitter:
         except Exception as exc:
             trace.emit_summary(status="failed", error_type=type(exc).__name__, error=str(exc))
             raise
-        finally:
-            if self._owns_data_manager:
-                await self.data_manager.close()
 
     async def _commit_data_manager(
         self,
@@ -141,23 +133,20 @@ class RewardCommitter:
             EvalStatus.TRUNCATED,
             EvalStatus.TRUNCATED.value,
         }
-        is_cloud = self.storage_type == "cloud"
-        route = {"sub_job_id": sub_job_id or self.data_manager.job_id} if is_cloud else {}
-        evaluation = self._build_eval_payload(session_id=session_id, eval_result=eval_result)
+        route = {"sub_job_id": sub_job_id or self.data_manager.job_id}
         reward_updates: dict[str, Any] = {
             "step_reward": eval_result.normalized_score_10,
             "reward": eval_result.normalized_score_10,
             "is_terminal": True,
             "is_truncated": truncated,
             "is_session_completed": True,
+            "eval": self._build_eval_payload(session_id=session_id, eval_result=eval_result),
         }
-        if is_cloud:
-            reward_updates["eval"] = evaluation
-            if self._reward_batcher is not None:
-                await self._commit_cloud_reward(session_id, route["sub_job_id"], reward_updates, reward_target)
-                return
+        if self._reward_batcher is not None:
+            await self._commit_cloud_reward(session_id, route["sub_job_id"], reward_updates, reward_target)
+            return
 
-        # SQLite and standalone evaluators without a Gateway use persisted targets.
+        # Standalone evaluators without a Gateway use persisted targets.
         rows, target = await self._read_reward_target(session_id, route)
         log.info(
             "EVAL REWARD rows: session=%s total_rows=%d target_found=%s",
@@ -166,10 +155,7 @@ class RewardCommitter:
             target is not None,
         )
         if target is None:
-            summary_metadata: dict[str, Any] = {"event_type": "evaluation_summary"}
-            if not is_cloud:
-                summary_metadata["eval"] = evaluation
-            summary = _existing_eval_summary_row(rows, session_id, is_cloud=is_cloud)
+            summary = _existing_eval_summary_row(rows)
             if summary is None:
                 reference = rows[-1] if rows else {}
                 record_ids = await self.data_manager.upsert_session_step_rows([{
@@ -188,17 +174,13 @@ class RewardCommitter:
                     "messages": [],
                     "request": None,
                     "response": "",
-                    "meta_json": summary_metadata,
+                    "meta_json": {"event_type": "evaluation_summary"},
                     "is_trainable": False,
                     **route,
                     **reward_updates,
                 }])
                 recorded = len(record_ids)
             else:
-                if not is_cloud:
-                    reward_updates["meta_json"] = _merge_meta_json(
-                        summary.get("meta_json"), summary_metadata,
-                    )
                 recorded = await _patch_persisted_row(
                     self.data_manager, summary, reward_updates, route,
                 )
@@ -214,8 +196,6 @@ class RewardCommitter:
             )
             return
 
-        if not is_cloud:
-            reward_updates["meta_json"] = _merge_meta_json(target.get("meta_json"), {"eval": evaluation})
         updated = await _patch_persisted_row(self.data_manager, target, reward_updates, route)
         if updated <= 0:
             raise RuntimeError(
@@ -370,7 +350,6 @@ class RewardCommitter:
         session_id: str,
         route: dict[str, str],
     ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
-        use_gateway_target = self.gateway_client is not None and bool(self.llm_model)
         columns = [
             "record_id",
             "session_id",
@@ -381,75 +360,10 @@ class RewardCommitter:
             "job_id",
             "created_at",
             "meta_json",
+            "dataset_type",
+            "sub_job_id",
+            "harness",
         ]
-        if self.storage_type == "cloud":
-            columns.extend(["dataset_type", "sub_job_id", "harness"])
-        target_step_id: int | None = None
-        if use_gateway_target:
-            try:
-                target_step_id = await self.gateway_client.get_latest_success_step(
-                    session_id,
-                    self.llm_model,
-                )
-            except Exception as exc:
-                log.warning(
-                    "EVAL REWARD gateway target lookup failed; using DB fallback: session=%s model=%s error=%s",
-                    session_id,
-                    self.llm_model,
-                    exc,
-                )
-
-        rows: list[dict[str, Any]] = []
-        if target_step_id is not None:
-            for attempt in range(self.db_read_retries + 1):
-                rows = await self.data_manager.list_session_steps(
-                    session_id,
-                    job_id=self.data_manager.job_id,
-                    step_id=target_step_id,
-                    llm_model=self.llm_model,
-                    columns=columns,
-                    checkout_latest=True,
-                    **route,
-                )
-                target = select_reward_target(
-                    rows,
-                    require_http_200=True,
-                )
-                if target is not None:
-                    return rows, target
-                if any(
-                    not metadata_from_row(row).get("synthetic_stop")
-                    and metadata_from_row(row).get("event_type")
-                    not in NON_TRAJECTORY_EVENT_TYPES | {"gateway_inference"}
-                    for row in rows
-                ):
-                    rows = await self.data_manager.list_session_steps(
-                        session_id,
-                        job_id=self.data_manager.job_id,
-                        step_id=target_step_id,
-                        llm_model=self.llm_model,
-                        columns=[*columns, "messages", "response"],
-                        checkout_latest=True,
-                        **route,
-                    )
-                    target = select_reward_target(rows, require_http_200=True)
-                    if target is not None:
-                        return rows, target
-                if attempt < self.db_read_retries:
-                    await asyncio.sleep(self.db_buffer_interval_s)
-            log.warning(
-                "EVAL REWARD gateway target not visible after retries: "
-                "session=%s model=%s step_id=%s retries=%d",
-                session_id,
-                self.llm_model,
-                target_step_id,
-                self.db_read_retries,
-            )
-            raise RuntimeError(
-                "Cannot commit evaluation reward: Gateway target step "
-                f"{target_step_id} is not visible for session {session_id}"
-            )
-
         rows = await self.data_manager.list_session_steps(
             session_id,
             job_id=self.data_manager.job_id,
@@ -457,11 +371,7 @@ class RewardCommitter:
             checkout_latest=True,
             **route,
         )
-        target = select_reward_target(
-            rows,
-            llm_model=self.llm_model if use_gateway_target else None,
-            require_http_200=use_gateway_target,
-        )
+        target = select_reward_target(rows)
         if target is None and any(
             not metadata_from_row(row).get("synthetic_stop")
             and metadata_from_row(row).get("event_type")
@@ -475,11 +385,7 @@ class RewardCommitter:
                 checkout_latest=True,
                 **route,
             )
-            target = select_reward_target(
-                rows,
-                llm_model=self.llm_model if use_gateway_target else None,
-                require_http_200=use_gateway_target,
-            )
+            target = select_reward_target(rows)
         return rows, target
 
     def _build_eval_payload(self, *, session_id: str, eval_result: EvalResult) -> dict[str, Any]:
@@ -515,23 +421,9 @@ def _matches_cloud_reward(row: dict[str, Any], patch: dict[str, Any]) -> bool:
     return True
 
 
-def _merge_meta_json(existing: Any, new_metadata: dict[str, Any]) -> str:
-    existing_obj = _load_meta_json(existing)
-    existing_obj.update(new_metadata)
-    return json.dumps(existing_obj, ensure_ascii=False)
-
-
-def _existing_eval_summary_row(
-    rows: list[dict[str, Any]], session_id: str, *, is_cloud: bool,
-) -> dict[str, Any] | None:
+def _existing_eval_summary_row(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
     for row in reversed(rows):
-        meta_json = metadata_from_row(row)
-        if meta_json.get("event_type") != "evaluation_summary":
-            continue
-        if is_cloud:
-            return row
-        eval_metadata = meta_json.get("eval")
-        if isinstance(eval_metadata, dict) and eval_metadata.get("session_id") == session_id:
+        if metadata_from_row(row).get("event_type") == "evaluation_summary":
             return row
     return None
 
@@ -540,17 +432,6 @@ def _next_step_id(rows: list[dict[str, Any]]) -> int:
     if not rows:
         return 0
     return max(int(row["step_id"] or 0) for row in rows) + 1
-
-
-def _load_meta_json(value: Any) -> dict[str, Any]:
-    if isinstance(value, dict):
-        return dict(value)
-    if not value:
-        return {}
-    parsed = json.loads(value)
-    if not isinstance(parsed, dict):
-        raise ValueError("meta_json must contain a JSON object")
-    return parsed
 
 
 async def _patch_persisted_row(
@@ -579,12 +460,6 @@ async def _patch_persisted_row(
     )
     if len(persisted) != 1:
         return 0
-    actual = persisted[0]
-    for field, expected in updates.items():
-        value = actual.get(field)
-        if field == "meta_json":
-            if _load_meta_json(value) != _load_meta_json(expected):
-                return 0
-        elif value != expected:
-            return 0
+    if not _matches_cloud_reward(persisted[0], updates):
+        return 0
     return 1

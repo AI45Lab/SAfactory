@@ -329,7 +329,7 @@ class SimulationWorkerGroup:
                 trace.update_context(gateway_completion_mode=completion_mode)
                 reward_target = None
                 if self.gateway_client is not None:
-                    require_flush = self.cfg.storage_type == "cloud" and completion_mode == "seal"
+                    require_flush = completion_mode == "seal"
                     with trace.span("gateway_finalize"):
                         gateway_finalized = await self._finalize_gateway_session(
                             result.session_id,
@@ -703,7 +703,7 @@ class SimulationWorkerGroup:
 
     async def _finish_scored_environment(self, lease: SimulationAgentLease, evaluation: EvalResult) -> None:
         threshold = getattr(self.cfg, "stop_after_success_score", None)
-        if threshold is None or self.cfg.storage_type != "cloud" or evaluation.status != EvalStatus.SUCCEEDED.value:
+        if threshold is None or evaluation.status != EvalStatus.SUCCEEDED.value:
             await self.data_manager.mark_environment_finished(lease.agent_id)
             return
 
@@ -727,8 +727,6 @@ class SimulationWorkerGroup:
                 await asyncio.sleep(0.25 * attempt)
 
     def _reward_route(self, lease: SimulationAgentLease) -> dict[str, str]:
-        if self.cfg.storage_type != "cloud":
-            return {}
         internal = lease.env_params.get(SAFACTORY_INTERNAL_ENV_KEY, {})
         return {"sub_job_id": internal.get("sub_job_id") or self.cfg.job_id}
 
@@ -780,9 +778,6 @@ class SimulationWorkerGroup:
         session: SessionContext,
         worker_id: int,
     ) -> SimulationStartRequest:
-        storage_config: Dict[str, Any] = {}
-        if self.cfg.storage_type == "sqlite":
-            storage_config["db_url"] = self.cfg.db_url
         public_env_params = materialize_dataset_env_params(
             strip_internal_env_params(lease.env_params)
         )
@@ -796,7 +791,6 @@ class SimulationWorkerGroup:
             temperature=self.cfg.llm_temperature,
             storage_type=self.cfg.storage_type,
             env_params=public_env_params,
-            storage_config=storage_config,
             agent_start_timeout_s=self.cfg.agent_start_timeout_s,
             record_mode="agent_runtime",
             agent_name=lease.agent_name,

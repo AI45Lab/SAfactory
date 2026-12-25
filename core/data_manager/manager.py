@@ -19,7 +19,7 @@ class DataManager:
     def __init__(
         self,
         job_id: str,
-        storage_type: str = "sqlite",
+        storage_type: str = "cloud",
         *,
         enable_upsert_batching: bool = False,
         upsert_batch_size: int = 100,
@@ -132,8 +132,8 @@ class DataManager:
 
     async def mark_group_finished(self, group_id: str) -> int:
         """Close the Cloud group's remaining environment rows without assigning scores."""
-        if self.storage_type != "cloud" or not self.job_id.strip() or not group_id.strip():
-            raise ValueError("mark_group_finished requires Cloud storage and nonempty job_id and group_id")
+        if not self.job_id.strip() or not group_id.strip():
+            raise ValueError("mark_group_finished requires nonempty job_id and group_id")
         return await self._strategy.update_environment_rows(
             EnvironmentQuery(job_id=self.job_id, group_id=group_id, finished=False),
             {"finished": True},
@@ -264,12 +264,7 @@ class DataManager:
         dataset: Optional[Any] = None,
         reward: Optional[float] = None,
     ) -> Optional[str]:
-        """
-        Record a single interaction step with full conversation history.
-
-        For SQLite: base64 images stored directly in messages
-        For Cloud: images uploaded to S3, URLs stored in messages
-        """
+        """Record a single interaction step with full conversation history."""
         session.total_reward += float(step_reward or 0.0)
         metadata = _metadata_object(meta_json)
         if dataset is not None:
@@ -376,14 +371,11 @@ class DataManager:
         rows: List[Dict[str, Any]],
     ) -> List[str]:
         """Patch explicitly supplied reward fields on existing session-step rows."""
-        identity_fields = {"job_id", "record_id", "dataset_type"}
+        identity_fields = {"job_id", "sub_job_id", "record_id", "dataset_type"}
         reward_fields = {
             "step_reward", "reward", "meta_json", "is_terminal",
-            "is_truncated", "is_session_completed",
+            "is_truncated", "is_session_completed", "eval",
         }
-        if self.storage_type == "cloud":
-            identity_fields.add("sub_job_id")
-            reward_fields.add("eval")
         normalized: List[Dict[str, Any]] = []
         seen_keys: set[tuple[str, str]] = set()
         field_shape: set[str] | None = None
@@ -494,7 +486,7 @@ class DataManager:
 
     @property
     def buffer_stats(self) -> Optional[dict]:
-        """Get buffer statistics (SQLite only)"""
+        """Get statistics for buffered writes when enabled."""
         if hasattr(self._strategy, 'buffer_stats'):
             return self._strategy.buffer_stats
         return None

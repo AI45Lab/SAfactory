@@ -36,8 +36,8 @@ async def _do_bulk_insert(
 ) -> None:
     """Submit follow-up batches in order, releasing rows as each batch completes."""
     total = submitted + len(rows)
-    batch_size_raw = os.environ.get("AIEVOBOX_SQLITE_BULK_INSERT_BATCH_SIZE")
-    pause_raw = os.environ.get("AIEVOBOX_SQLITE_BULK_INSERT_PAUSE_S")
+    batch_size_raw = os.environ.get("AIEVOBOX_BULK_INSERT_BATCH_SIZE")
+    pause_raw = os.environ.get("AIEVOBOX_BULK_INSERT_PAUSE_S")
     try:
         batch_size = max(1, int(batch_size_raw or batch_size))
     except (TypeError, ValueError):
@@ -131,7 +131,7 @@ async def sync_configs_to_db(
     sub_job_size: int | None = None,
 ) -> List[Dict[str, Any]]:
     """Synchronize configs without leaking a connection or backend client."""
-    if storage_type not in {"sqlite", "cloud"}:
+    if storage_type != "cloud":
         raise ValueError(f"Unknown storage type: {storage_type}")
     if rebuild_table and resume:
         raise ValueError("--rebuild-table and --resume cannot be used together")
@@ -171,23 +171,22 @@ async def sync_configs_to_db(
     )
     startup_count = max(0, int(startup_submit_count))
     shards = None
-    if storage_type == "cloud":
-        size = sub_job_size or len(rows)
-        if len(rows) > size:
-            from wt_sdk import plan_shards
+    size = sub_job_size or len(rows)
+    if len(rows) > size:
+        from wt_sdk import plan_shards
 
-            shards = plan_shards(job_id, math.ceil(len(rows) / size))
-            startup_count = min(max(1, startup_count), size)
+        shards = plan_shards(job_id, math.ceil(len(rows) / size))
+        startup_count = min(max(1, startup_count), size)
 
-        # Assign only after replica/epoch ordering is final. Replicas share nested params.
-        for index, row in enumerate(rows):
-            params = row["env_params"]
-            params[SAFACTORY_INTERNAL_ENV_KEY] = {
-                **params.get(SAFACTORY_INTERNAL_ENV_KEY, {}),
-                "sub_job_id": shards[index // size] if shards else job_id,
-            }
-            if shards:
-                row["sub_job_ids"] = shards
+    # Assign only after replica/epoch ordering is final. Replicas share nested params.
+    for index, row in enumerate(rows):
+        params = row["env_params"]
+        params[SAFACTORY_INTERNAL_ENV_KEY] = {
+            **params.get(SAFACTORY_INTERNAL_ENV_KEY, {}),
+            "sub_job_id": shards[index // size] if shards else job_id,
+        }
+        if shards:
+            row["sub_job_ids"] = shards
 
     if existing:
         await data_manager.delete_job_rows(job_id)

@@ -27,10 +27,9 @@ S3Uploader = None
 S3Downloader = None
 
 _WT_SDK_IMPORT_ERROR = (
-    "Cloud storage requires the optional private dependency "
+    "Cloud storage requires the private dependency "
     "wt-data-platform-sdk, which provides the wt_sdk package. "
-    "Install the cloud dependency after configuring repository credentials "
-    "or run with --storage-type sqlite to avoid this dependency."
+    "Configure repository credentials and install requirements-cloud.txt."
 )
 
 

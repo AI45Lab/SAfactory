@@ -5,7 +5,6 @@ import logging
 import math
 import os
 import re
-import sys
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
@@ -20,7 +19,6 @@ from .types import SimulationRunConfig
 
 log = logging.getLogger("manager.simulation_config")
 
-DEFAULT_SQLITE_DB_URL = "sqlite://env_trajs.db"
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 _RJOB_DEFAULT_CONFIG: Dict[str, Any] = {
@@ -458,19 +456,15 @@ def load_simulation_run_config(args: Any) -> SimulationRunConfig:
     agent_config = getattr(args, "agent_config", None)
     agent_start_config = getattr(args, "agent_start_config", None)
 
-    storage_type = str(args.storage_type or "sqlite").strip().lower()
+    storage_type = str(args.storage_type or "cloud").strip().lower()
+    if storage_type != "cloud":
+        raise ValueError(f"Unsupported storage type: {storage_type!r}")
     sub_job_size = getattr(args, "sub_job_size", None)
-    if sub_job_size is not None:
-        if storage_type != "cloud":
-            raise ValueError("--sub-job-size requires --storage-type cloud")
-        if sub_job_size <= 0:
-            raise ValueError("--sub-job-size must be positive")
+    if sub_job_size is not None and sub_job_size <= 0:
+        raise ValueError("--sub-job-size must be positive")
     stop_after_success_score = getattr(args, "stop_after_success_score", None)
-    if stop_after_success_score is not None:
-        if storage_type != "cloud":
-            raise ValueError("--stop-after-success-score requires --storage-type cloud")
-        if not 0 <= stop_after_success_score <= 10:
-            raise ValueError("--stop-after-success-score must be a finite number between 0 and 10")
+    if stop_after_success_score is not None and not 0 <= stop_after_success_score <= 10:
+        raise ValueError("--stop-after-success-score must be a finite number between 0 and 10")
     row_prefetch_batch_size = getattr(args, "row_prefetch_batch_size", 200)
     if row_prefetch_batch_size is None:
         row_prefetch_batch_size = 200
@@ -480,8 +474,6 @@ def load_simulation_run_config(args: Any) -> SimulationRunConfig:
         raise ValueError("--row-prefetch-batch-size must be a positive integer") from exc
     if row_prefetch_batch_size < 1:
         raise ValueError("--row-prefetch-batch-size must be a positive integer")
-    db_url = _db_url_for_storage(storage_type, getattr(args, "db_path", None))
-    _validate_storage_db_url(storage_type, db_url)
 
     return SimulationRunConfig(
         job_id=job_id,
@@ -489,7 +481,6 @@ def load_simulation_run_config(args: Any) -> SimulationRunConfig:
         agent_config=None if agent_config is None else str(agent_config),
         agent_start_config=None if agent_start_config is None else str(agent_start_config),
         storage_type=storage_type,
-        db_url=db_url,
         pool_size=pool_size,
         warm_pool_size=warm_pool_size,
         startup_submit_count=startup_submit_count,
@@ -629,23 +620,6 @@ def load_simulation_run_config(args: Any) -> SimulationRunConfig:
     )
 
 
-def _db_url_for_storage(storage_type: str, raw_db_path: Any) -> str:
-    if storage_type == "sqlite":
-        return str(raw_db_path or DEFAULT_SQLITE_DB_URL).strip()
-    if storage_type == "cloud":
-        if raw_db_path:
-            log.warning("cloud storage ignores --db-path and uses wt-data-gateway default database URIs")
-        return ""
-    raise ValueError(f"Unsupported storage type: {storage_type!r}")
-
-
-def _validate_storage_db_url(storage_type: str, db_url: str) -> None:
-    if db_url.startswith("--db-path"):
-        raise ValueError("--db-path value must be a URI only, for example sqlite://env_trajs.db")
-    if storage_type == "sqlite" and not db_url.startswith("sqlite://"):
-        raise ValueError(f"sqlite storage requires a sqlite:// db path, got {db_url!r}")
-
-
 def _float_at_least(value: Any, *, default: float, minimum: float) -> float:
     try:
         number = float(value)
@@ -696,9 +670,6 @@ def build_manager_runtime_config(cfg: SimulationRunConfig) -> Dict[str, Any]:
             for key in ("PATCHEVAL_CLAUDE_GATEWAY_BASE_URL", "PATCHEVAL_OPENHANDS_GATEWAY_BASE_URL"):
                 if env.get(key):
                     env[key] = job_sessions_url(env[key], cfg.job_id)
-    database_cfg: Dict[str, Any] = {"driver": cfg.storage_type}
-    if cfg.storage_type == "sqlite":
-        database_cfg["sqlite_path"] = cfg.db_url
 
     return {
         "mode": cfg.mode,
@@ -706,7 +677,7 @@ def build_manager_runtime_config(cfg: SimulationRunConfig) -> Dict[str, Any]:
         "row_wait_timeout_s": float(cfg.row_wait_timeout_s),
         "row_fetch_timeout_s": float(cfg.row_fetch_timeout_s),
         "row_prefetch_batch_size": int(cfg.row_prefetch_batch_size),
-        "database": database_cfg,
+        "database": {"driver": cfg.storage_type},
         "cluster": {
             "gateway_base_url": cfg.gateway_base_url,
             "docker": {

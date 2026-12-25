@@ -1,6 +1,5 @@
 import asyncio
 import atexit
-import copy
 import json
 import logging
 import os
@@ -10,7 +9,6 @@ import sys
 import threading
 import time
 import uuid
-import numpy as np
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from typing import Any, Dict, List, Optional
@@ -121,9 +119,8 @@ def _required_gateway_base_url() -> str:
 def _assistant_message_from_stored_response(response: Any) -> Optional[Dict[str, Any]]:
     """Rebuild this step's assistant turn from ``session_steps.response``.
 
-    What the column holds depends on the storage backend: the whole chat
-    completion envelope on sqlite, the extracted message on cloud, and plain
-    assistant text on legacy rows. All three resolve to the same turn here.
+    Cloud rows can contain a message or plain assistant text. Older rows may
+    contain a full chat completion envelope.
 
     The message is returned verbatim. The training-side mask builder compares
     every non-``content`` key for exact equality against the turn it generated,
@@ -144,8 +141,6 @@ def _assistant_message_from_stored_response(response: Any) -> Optional[Dict[str,
     if isinstance(payload, dict):
         if payload.get("role"):
             return payload
-        # The sqlite backend persists the whole envelope. Reading the message
-        # back out is what keeps those trajectories trainable at all.
         choices = payload.get("choices")
         if isinstance(choices, list):
             for choice in choices:
@@ -336,12 +331,12 @@ async def get_rollout_data(request: Request):
     )
 
 
-async def init_data_manager(job_session: str, storage_type: str, db_url: str, restart_training: bool = False):
+async def init_data_manager(job_session: str, storage_type: str, restart_training: bool = False):
     """Initialize the DataManager for querying the database."""
     global data_manager, last_served_id
-    data_manager = DataManager(job_id=job_session, storage_type=storage_type, db_url=db_url)
+    data_manager = DataManager(job_id=job_session, storage_type=storage_type)
     await data_manager.init()
-    logger.info(f"DataManager initialized with {storage_type} DB: {db_url}, job_session: {job_session}")
+    logger.info(f"DataManager initialized with {storage_type} storage, job_session: {job_session}")
 
     # Initialize cursor based on restart_training flag
     if restart_training:
@@ -369,9 +364,7 @@ def start_aievobox_process(data: dict):
     # Keep a single job_session for both reader and writer process.
     job_session = str(data.get("job_session") or uuid.uuid4().hex)
 
-    # Database path
-    storage_type = os.environ.get("STORAGE_TYPE", "sqlite")
-    db_url = os.environ.get("AIEVOBOX_DB_URL", f"sqlite:///{AIEVOBOX_ROOT}/rl/rl.db")
+    storage_type = gateway_autostart.storage_type_from_env()
     gateway_base_url = _required_gateway_base_url()
 
     # Run async init in a new event loop (since we're in a thread)
@@ -379,7 +372,7 @@ def start_aievobox_process(data: dict):
     asyncio.set_event_loop(loop)
     try:
         loop.run_until_complete(
-            init_data_manager(job_session=job_session, storage_type=storage_type, db_url=db_url, restart_training=restart_training)
+            init_data_manager(job_session=job_session, storage_type=storage_type, restart_training=restart_training)
         )
     finally:
         loop.close()
@@ -411,7 +404,6 @@ def start_aievobox_process(data: dict):
     cmd = [
         "python3", launcher_script,
         "--mode", mode,
-        "--db-path", db_url,
         "--storage-type", storage_type,
         *(["--agent-config", agent_config] if agent_config else ["--agent-root", agent_root]),
         *(["--agent-start-config", agent_start_config] if agent_start_config else []),
@@ -426,7 +418,7 @@ def start_aievobox_process(data: dict):
     ]
 
     logger.info(f"Starting launcher.py: {' '.join(cmd)}")
-    logger.info(f"Config: group_size={group_size}, db_url={db_url}")
+    logger.info(f"Config: group_size={group_size}, storage_type={storage_type}")
     logger.info(f"Gateway base URL: {gateway_base_url}")
 
     try:
@@ -454,7 +446,8 @@ async def start_rollout(request: Request):
 
     try:
         _required_gateway_base_url()
-    except RuntimeError as exc:
+        gateway_autostart.storage_type_from_env()
+    except (RuntimeError, ValueError) as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     # Start AIEvoBox in a background thread

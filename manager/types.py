@@ -42,7 +42,6 @@ class SimulationRunConfig:
     agent_config: Optional[str]
     agent_start_config: Optional[str]
     storage_type: str
-    db_url: str
     pool_size: int
     warm_pool_size: int
     startup_submit_count: int

@@ -694,7 +694,7 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
                     )
 
             task.add_done_callback(_remove_close_task)
-            if cfg.storage_type == "cloud" and completion_mode == "seal":
+            if completion_mode == "seal":
                 # Let an idle session finish on the first POST, without cancelling a slow seal.
                 await asyncio.wait({task}, timeout=0.02)
 
@@ -728,27 +728,19 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
         storage: GatewayStorage = app.state.gateway_storage
         close_tasks: dict[tuple[str, str], asyncio.Task[None]] = app.state.gateway_session_close_tasks
         # Resume can remove idle bindings, but a timed-out request can still submit a step.
-        if require_closed or cfg.storage_type == "cloud":
-            for sid in session_ids:
-                status = await resolver.get_status(sid, job_id=job_id)
-                if status and (
-                    (require_closed and status["status"] != "closed")
-                    or status["active_request_count"] or status["active_stream_count"]
-                ):
-                    raise HTTPException(status_code=409, detail="session is not ready to clean")
-        else:
-            await resolver.validate_session_jobs(session_ids, job_id)
+        for sid in session_ids:
+            status = await resolver.get_status(sid, job_id=job_id)
+            if status and (
+                (require_closed and status["status"] != "closed")
+                or status["active_request_count"] or status["active_stream_count"]
+            ):
+                raise HTTPException(status_code=409, detail="session is not ready to clean")
         closing = [
             task for sid in session_ids
             if (task := close_tasks.get((job_id, sid))) is not None and not task.done()
         ]
-        if cfg.storage_type == "cloud":
-            if closing or any(telemetry.has_pending_writes(job_id, sid) for sid in session_ids):
-                raise HTTPException(status_code=409, detail="session is not ready to clean")
-        elif closing:
-            for task in closing:
-                task.cancel()
-            await asyncio.gather(*closing, return_exceptions=True)
+        if closing or any(telemetry.has_pending_writes(job_id, sid) for sid in session_ids):
+            raise HTTPException(status_code=409, detail="session is not ready to clean")
         telemetry_removed = await telemetry.clear_session_cache(session_ids, job_id=job_id)
         clear_storage = getattr(storage, "clear_session_cache", None)
         storage_removed = await clear_storage(session_ids, job_id=job_id) if callable(clear_storage) else 0
@@ -857,7 +849,7 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
             {
                 "status": "ready",
                 "storage_type": cfg.storage_type,
-                "storage_config": _ready_storage_config(cfg),
+                "storage_config": {},
             }
         )
 
@@ -1568,7 +1560,7 @@ async def _finalize_session_close(
     drained = False
     telemetry_status = "timeout"
     timeout_s = max(0.001, float(cfg.session_close_timeout_s))
-    cloud_seal = cfg.storage_type == "cloud" and binding.close_completion_mode == "seal"
+    cloud_seal = binding.close_completion_mode == "seal"
     deadline_s = timeout_s * 2 if cloud_seal else timeout_s
 
     async def finalize() -> bool:
@@ -1650,14 +1642,6 @@ async def _wait_for_session_drain(binding: GatewaySessionBinding, drain_timeout_
             next_log_at = now + 1.0
         await asyncio.sleep(0.05)
     return True
-
-
-def _ready_storage_config(cfg: GatewayConfig) -> dict[str, Any]:
-    storage_config = dict(cfg.storage_config or {})
-    public: dict[str, Any] = {}
-    if "db_url" in storage_config:
-        public["db_url"] = storage_config["db_url"]
-    return public
 
 
 def _metric_label(value: str) -> str:

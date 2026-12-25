@@ -1,14 +1,7 @@
 """Auto-start a Safactory gateway that fronts the RL llm_proxy.
 
-In the two-layer RL topology (docker -> gateway -> llm_proxy -> sglang) the
-gateway must run on the same machine as the launcher and its DB, because for
-SQLite the gateway telemetry and the launcher trajectory rows share one file.
-buffer_server owns that machine, so it starts the gateway here:
-
-- generate a gateway config from the RL env vars: one route (keyed by RL_MODEL)
-  whose base_url points at the in-process llm_proxy, storage sharing the RL DB
-  (AIEVOBOX_DB_URL, so it matches launcher --db-path).
-- launch `python -m gateway --config <generated>` and wait for /readyz.
+The buffer server starts the Gateway before the launcher. Both inherit the
+same WT SDK settings and the Gateway routes RL_MODEL to the in-process proxy.
 
 Disable with AIEVOBOX_GATEWAY_AUTOSTART=0 to use an external/manual gateway.
 """
@@ -33,10 +26,15 @@ def autostart_enabled() -> bool:
     return str(val).strip().lower() not in ("0", "false", "no")
 
 
-def build_gateway_config(*, aievobox_root: str) -> Dict[str, Any]:
+def storage_type_from_env() -> str:
+    storage_type = os.environ.get("STORAGE_TYPE", "cloud").strip().lower()
+    if storage_type != "cloud":
+        raise ValueError(f"Unsupported STORAGE_TYPE: {storage_type!r}")
+    return storage_type
+
+
+def build_gateway_config() -> Dict[str, Any]:
     """Build a gateway config dict routing to the in-process RL llm_proxy."""
-    db_url = os.environ.get("AIEVOBOX_DB_URL", f"sqlite:///{aievobox_root}/rl/rl.db")
-    storage_type = os.environ.get("STORAGE_TYPE", "sqlite")
     port = int(os.environ.get("AIEVOBOX_GATEWAY_PORT", "8000"))
     route = os.environ.get("RL_MODEL", "default")
     proxy_host = os.environ.get("LLM_PROXY_HOST", "127.0.0.1")
@@ -50,9 +48,8 @@ def build_gateway_config(*, aievobox_root: str) -> Dict[str, Any]:
         "listen_host": "0.0.0.0",
         "listen_port": port,
         "base_session_path": "/v1/sessions",
-        "storage_type": storage_type,
-        # Must match launcher --db-path (= AIEVOBOX_DB_URL) or launcher /readyz fails.
-        "storage_config": {"db_url": db_url},
+        "storage_type": storage_type_from_env(),
+        "storage_config": {},
         "llm_routes": {
             route: {
                 # llm_proxy exposes POST /v1/chat/completions; gateway appends
@@ -98,7 +95,7 @@ def ensure_started(*, aievobox_root: str, config_dir: str) -> Optional[subproces
     if _gateway_process is not None and _gateway_process.poll() is None:
         return _gateway_process
 
-    cfg = build_gateway_config(aievobox_root=aievobox_root)
+    cfg = build_gateway_config()
     os.makedirs(config_dir, exist_ok=True)
     cfg_path = os.path.join(config_dir, "gateway.rl.generated.yaml")
     with open(cfg_path, "w", encoding="utf-8") as f:
