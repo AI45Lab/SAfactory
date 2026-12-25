@@ -11,7 +11,6 @@ import tempfile
 from typing import List, Dict, Optional, Any, Set
 from datetime import date
 
-from core.data_manager.cloud_delete_guard import CloudDeleteGuard
 from core.data_manager.contracts import EnvironmentQuery, SessionStepQuery
 from core.data_manager.strategy.base_strategy import StorageStrategy
 from core.perf_trace import PerfTrace
@@ -328,8 +327,6 @@ class CloudStrategy(StorageStrategy):
         dldb_model: Optional[str] = None,
         enable_dldb_timing_logs: bool = False,
         dldb_metrics_log_path: Optional[str] = None,
-        confirm_cloud_delete_job_id: str = "",
-        confirm_production: bool = False,
     ):
         self.db_url = str(db_url or "").strip()
         self.profile: Optional[str] = None
@@ -340,8 +337,6 @@ class CloudStrategy(StorageStrategy):
         self.dldb_model = dldb_model
         self.enable_dldb_timing_logs = enable_dldb_timing_logs
         self.dldb_metrics_log_path = dldb_metrics_log_path
-        self.confirm_cloud_delete_job_id = str(confirm_cloud_delete_job_id or "").strip()
-        self.confirm_production = bool(confirm_production)
 
         self.client: Any = None
         self.env_manager: Any = None
@@ -710,99 +705,49 @@ class CloudStrategy(StorageStrategy):
                 updated += 1
         return updated
 
-    async def _preflight_destructive_delete(
-        self,
-        *,
-        operation: str,
-        job_id: str,
-        landing_filter: str,
-    ) -> int:
-        guard = CloudDeleteGuard(
-            client=self.client,
-            db_uri=self.db_url,
-            landing_table=str(self.landing_table or ""),
-            profile=self.profile,
-            confirmed_job_id=self.confirm_cloud_delete_job_id,
-            confirm_production=self.confirm_production,
-        )
-        return await guard.preflight(
-            operation=operation,
-            job_id=job_id,
-            landing_filter=landing_filter,
-        )
+    @staticmethod
+    def _job_delete_filter(job_id: Optional[str]) -> str:
+        if not job_id or not job_id.strip():
+            raise ValueError("job_id is required for cloud deletion")
+        return f"job_id = '{_escape_sql_literal(job_id)}'"
 
     async def delete_session_step_rows(self, query: SessionStepQuery) -> int:
-        await self.init()
-        job_id = str(query.job_id or "").strip()
+        landing_filter = self._job_delete_filter((query.job_id or "").strip())
         if query.record_id or query.record_ids:
-            record_ids = tuple(dict.fromkeys(
-                item for item in (query.record_id,) + query.record_ids if item
-            ))
-            quoted = ", ".join(
-                f"'{_escape_sql_literal(item)}'" for item in record_ids if item
-            )
-            clauses = [f"id IN ({quoted})"]
-            if job_id:
-                clauses.insert(0, f"job_id = '{_escape_sql_literal(job_id)}'")
-            landing_filter = " AND ".join(clauses)
-            selected = await self._preflight_destructive_delete(
-                operation="delete_session_step_rows",
-                job_id=job_id,
-                landing_filter=landing_filter,
-            )
-            return await self._delete_landing_rows(landing_filter, selected)
-        session_ids = list(query.session_ids)
-        if query.session_id:
-            session_ids.append(query.session_id)
-        unique_session_ids = tuple(dict.fromkeys(item for item in session_ids if item))
-        clauses = []
-        if job_id:
-            clauses.append(f"job_id = '{_escape_sql_literal(job_id)}'")
-        if unique_session_ids:
-            quoted_sessions = ", ".join(
-                f"'{_escape_sql_literal(item)}'" for item in unique_session_ids
-            )
-            clauses.append(f"session_id IN ({quoted_sessions})")
-        if not clauses:
-            raise ValueError("job_id or session_ids is required for cloud deletion")
-        landing_filter = " AND ".join(clauses)
-        selected = await self._preflight_destructive_delete(
-            operation="delete_session_step_rows",
-            job_id=job_id,
-            landing_filter=landing_filter,
-        )
-        return await self._delete_landing_rows(landing_filter, selected)
+            column, ids = "id", (query.record_id, *query.record_ids)
+        elif query.session_id or query.session_ids:
+            column, ids = "session_id", (*query.session_ids, query.session_id)
+        else:
+            return await self._delete_landing_rows(landing_filter)
 
-    async def _delete_landing_rows(self, landing_filter: str, selected: int) -> int:
-        if not selected:
+        unique_ids = dict.fromkeys(item for item in ids if item)
+        if not unique_ids:
             return 0
-        result = await asyncio.to_thread(self.client.delete_landing, landing_filter)
-        deleted = (
-            int(result)
-            if isinstance(result, int) and not isinstance(result, bool)
-            else selected
-        )
-        log.info(
-            "Cloud landing delete completed: selected_rows=%d deleted_rows=%d filter=%s",
-            selected,
-            deleted,
-            landing_filter,
-        )
+        quoted = ", ".join(f"'{_escape_sql_literal(item)}'" for item in unique_ids)
+        return await self._delete_landing_rows(f"{landing_filter} AND {column} IN ({quoted})")
+
+    async def _delete_landing_rows(self, landing_filter: str) -> int:
+        await self.init()
+        deleted = await asyncio.to_thread(self.client.delete_landing, landing_filter)
+        if deleted == 0:
+            # wt_sdk also returns zero when its internal count fails or reads a stale snapshot.
+            remaining = await asyncio.to_thread(
+                self.client.query_data,
+                filter_query=landing_filter,
+                columns=["id"],
+                limit=1,
+                checkout_latest=True,
+                table=self.landing_table,
+            )
+            if remaining:
+                raise RuntimeError(f"Cloud landing rows remain after deletion: {landing_filter}")
+        log.info("Cloud landing delete completed: deleted_rows=%d filter=%s", deleted, landing_filter)
         return deleted
 
     async def delete_job_rows(self, job_id: str) -> None:
-        await self.init()
+        landing_filter = self._job_delete_filter(job_id)
         rows = await self.list_environment_rows(EnvironmentQuery(job_id=job_id))
-        landing_filter = f"job_id = '{_escape_sql_literal(job_id)}'"
-        await self._preflight_destructive_delete(
-            operation="delete_job_rows",
-            job_id=job_id,
-            landing_filter=landing_filter,
-        )
-        await asyncio.to_thread(
-            self.client.delete_landing,
-            landing_filter,
-        )
+        await self._delete_landing_rows(landing_filter)
         for row in rows:
             env_id = str(row.get("env_id") or "")
             if env_id and not await asyncio.to_thread(self.env_manager.delete_config, env_id):
