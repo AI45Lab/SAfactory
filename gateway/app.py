@@ -773,6 +773,9 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
                     )
 
             task.add_done_callback(_remove_close_task)
+            if cfg.storage_type == "cloud" and completion_mode == "seal":
+                # Let an idle session finish on the first POST, without cancelling a slow seal.
+                await asyncio.wait({task}, timeout=0.02)
 
         if binding.status == "closing":
             return JSONResponse(
@@ -798,10 +801,33 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
         telemetry: TelemetryRecorder = app.state.gateway_telemetry
         return {"step_id": await telemetry.latest_success_step_id(session_id, model, job_id=job_id)}
 
-    async def clear_session_state(job_id: str, session_ids: list[str]) -> dict[str, int]:
+    async def clear_session_state(job_id: str, session_ids: list[str], *, require_closed: bool) -> dict[str, int]:
         resolver: SessionResolver = app.state.gateway_resolver
         telemetry: TelemetryRecorder = app.state.gateway_telemetry
         storage: GatewayStorage = app.state.gateway_storage
+        close_tasks: dict[tuple[str, str], asyncio.Task[None]] = app.state.gateway_session_close_tasks
+        # Resume can remove idle bindings, but a timed-out request can still submit a step.
+        if require_closed or cfg.storage_type == "cloud":
+            for sid in session_ids:
+                status = await resolver.get_status(sid, job_id=job_id)
+                if status and (
+                    (require_closed and status["status"] != "closed")
+                    or status["active_request_count"] or status["active_stream_count"]
+                ):
+                    raise HTTPException(status_code=409, detail="session is not ready to clean")
+        else:
+            await resolver.validate_session_jobs(session_ids, job_id)
+        closing = [
+            task for sid in session_ids
+            if (task := close_tasks.get((job_id, sid))) is not None and not task.done()
+        ]
+        if cfg.storage_type == "cloud":
+            if closing or any(telemetry.has_pending_writes(job_id, sid) for sid in session_ids):
+                raise HTTPException(status_code=409, detail="session is not ready to clean")
+        elif closing:
+            for task in closing:
+                task.cancel()
+            await asyncio.gather(*closing, return_exceptions=True)
         telemetry_removed = await telemetry.clear_session_cache(session_ids, job_id=job_id)
         clear_storage = getattr(storage, "clear_session_cache", None)
         storage_removed = await clear_storage(session_ids, job_id=job_id) if callable(clear_storage) else 0
@@ -813,15 +839,7 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
         }
 
     async def clean_session(job_id: str, session_id: str) -> Response:
-        resolver: SessionResolver = app.state.gateway_resolver
-        status = await resolver.get_status(session_id, job_id=job_id)
-        if status is not None and (
-            status.get("status") != "closed"
-            or int(status.get("active_request_count") or 0) > 0
-            or int(status.get("active_stream_count") or 0) > 0
-        ):
-            raise HTTPException(status_code=409, detail="session is not ready to clean")
-        removed = await clear_session_state(job_id, [session_id])
+        removed = await clear_session_state(job_id, [session_id], require_closed=True)
         log.info("Gateway session cleaned: session_id=%s removed=%s", session_id, removed)
         return JSONResponse({"session_id": session_id, "status": "cleaned", "removed": removed})
 
@@ -837,17 +855,7 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
         if not session_ids:
             raise HTTPException(status_code=400, detail="session_ids must be a non-empty list")
 
-        await app.state.gateway_resolver.validate_session_jobs(session_ids, job_id)
-        close_tasks: dict[tuple[str, str], asyncio.Task[None]] = app.state.gateway_session_close_tasks
-        cancelled = [
-            close_tasks.pop((job_id, sid))
-            for sid in session_ids if (job_id, sid) in close_tasks
-        ]
-        for task in cancelled:
-            task.cancel()
-        if cancelled:
-            await asyncio.gather(*cancelled, return_exceptions=True)
-        removed = await clear_session_state(job_id, session_ids)
+        removed = await clear_session_state(job_id, session_ids, require_closed=False)
         log.info("Gateway session cache cleared: sessions=%d removed=%s", len(session_ids), removed)
         return {
             "session_ids": session_ids,
@@ -1779,34 +1787,45 @@ async def _finalize_session_close(
 ) -> None:
     drained = False
     telemetry_status = "timeout"
+    timeout_s = max(0.001, float(cfg.session_close_timeout_s))
+    cloud_seal = cfg.storage_type == "cloud" and binding.close_completion_mode == "seal"
+    deadline_s = timeout_s * 2 if cloud_seal else timeout_s
 
     async def finalize() -> bool:
         session_drained = True
-        if cfg.close_mode == "soft_close":
-            session_drained = await _wait_for_session_drain(
-                binding,
-                cfg.session_close_timeout_s,
-            )
+        if cfg.close_mode == "soft_close" or cloud_seal:
+            session_drained = await _wait_for_session_drain(binding, deadline_s)
         await telemetry.wait_for_session_flush(binding)
+        if cloud_seal and session_drained and binding.llm_step_count > binding.request_count:
+            # A forward can be cancelled before it submits its trajectory to telemetry.
+            raise RuntimeError(f"Missing Gateway trajectory for session {binding.session_id}")
         return session_drained
 
-    try:
-        drained = await asyncio.wait_for(
-            finalize(),
-            timeout=max(0.001, float(cfg.session_close_timeout_s)),
+    # The first window only emits a warning. Keep one close task and one final result.
+    warning = None
+    if cloud_seal:
+        warning = asyncio.get_running_loop().call_later(
+            timeout_s, log.warning, "Gateway seal still pending after %.1fs: session_id=%s",
+            timeout_s, binding.session_id,
         )
+    try:
+        drained = await asyncio.wait_for(finalize(), timeout=deadline_s)
         telemetry_status = "flushed" if drained else "timeout"
     except asyncio.TimeoutError:
         log.warning(
             "Gateway session close timed out: session_id=%s timeout_s=%.1f",
             binding.session_id,
-            cfg.session_close_timeout_s,
+            deadline_s,
         )
     except asyncio.CancelledError:
         raise
     except Exception:
+        if cloud_seal:
+            telemetry_status = "failed"
         log.exception("Gateway session close finalization failed: session_id=%s", binding.session_id)
     finally:
+        if warning is not None:
+            warning.cancel()
         await resolver.finish_close_session(
             binding,
             drained=drained,

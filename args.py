@@ -162,12 +162,6 @@ def parse_simulation_args(argv: Sequence[str] | None = None) -> argparse.Namespa
         help="Total timeout for polling gateway session close completion.",
     )
     parser.add_argument(
-        "--gateway-close-retries",
-        type=int,
-        default=1,
-        help="Deprecated compatibility option; close polling is bounded by --gateway-close-timeout-s.",
-    )
-    parser.add_argument(
         "--gateway-close-retry-backoff-s",
         type=float,
         default=10.0,

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import uuid
 from typing import Any, Dict, Optional
 
+from core.data_manager.contracts import gateway_record_id
 from gateway.models import GatewaySessionBinding, GatewayTelemetryRecord
 
 
@@ -25,16 +25,13 @@ def build_gateway_step_row(
     meta_json["dataset"] = dataset
     if provider_meta:
         meta_json.update(provider_meta)
-    record_id = str(uuid.uuid5(
-        uuid.NAMESPACE_URL,
-        ":".join((
-            job_id,
-            record.session_id,
-            str(record.seq_id),
-            record.requested_model,
-            record.event_type,
-        )),
-    ))
+    record_id = gateway_record_id(
+        job_id=job_id,
+        session_id=record.session_id,
+        step_id=record.seq_id,
+        llm_model=record.requested_model,
+        event_type=record.event_type,
+    )
     return {
         "record_id": record_id,
         "session_id": record.session_id,

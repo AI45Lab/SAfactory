@@ -452,6 +452,33 @@ class DataManager:
             checkout_latest=checkout_latest,
         ))
 
+    async def list_session_steps_by_record_ids(
+        self,
+        *,
+        job_id: str,
+        sub_job_id: str,
+        record_ids: List[str],
+        columns: List[str],
+        checkout_latest: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Read selected fields across sessions in one Landing partition."""
+        ids = tuple(record_ids)
+        if not ids:
+            return []
+        if isinstance(record_ids, str) or any(
+            not isinstance(key, str) or not key.strip() for key in (job_id, sub_job_id, *ids)
+        ):
+            raise ValueError("job_id, sub_job_id and record IDs must be non-empty")
+        if not columns or isinstance(columns, str):
+            raise ValueError("record ID queries require explicit columns")
+        return await self._strategy.list_session_step_rows(SessionStepQuery(
+            job_id=job_id,
+            sub_job_id=sub_job_id,
+            record_ids=ids,
+            columns=tuple(columns),
+            checkout_latest=checkout_latest,
+        ))
+
     async def update_session_step_rows(
         self,
         *,

@@ -2,8 +2,22 @@
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
+
+
+def gateway_record_id(
+    *,
+    job_id: str,
+    session_id: str,
+    step_id: int,
+    llm_model: str,
+    event_type: str = "gateway_inference",
+) -> str:
+    """Reproduce the persisted Gateway ID using the requested model and sequence."""
+    name = ":".join((job_id, session_id, str(step_id), llm_model, event_type))
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, name))
 
 
 @dataclass

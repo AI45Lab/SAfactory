@@ -358,7 +358,6 @@ class SimulationFlow:
             gateway_base_url=self.cfg.gateway_base_url,
             job_id=self.cfg.job_id,
             close_timeout_s=self.cfg.gateway_close_timeout_s,
-            close_retries=self.cfg.gateway_close_retries,
             retry_backoff_s=self.cfg.gateway_close_retry_backoff_s,
         )
         self.reward_committer = RewardCommitter(
@@ -412,6 +411,13 @@ class SimulationFlow:
                     await self.agent_start_client.close()
             except Exception:
                 log.exception("agent start client close failed (ignored)")
+
+        if self.reward_committer is not None:
+            try:
+                with trace.span("reward_committer_close"):
+                    await self.reward_committer.close()
+            except Exception:
+                log.exception("reward committer close failed (ignored)")
 
         if self.gateway_client is not None:
             try:
