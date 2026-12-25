@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 import shutil
 import sys
 from collections.abc import Sequence
@@ -73,14 +72,6 @@ def _build_formatter() -> logging.Formatter:
     )
 
 
-def _sanitize_run_name(run_name: str | None) -> str:
-    cleaned = (run_name or "").strip()
-    if not cleaned:
-        return ""
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", cleaned)
-    return cleaned.strip("._-")
-
-
 class ConsoleFilter(logging.Filter):
     """
     Keep console output focused on the run's main control flow.
@@ -127,14 +118,12 @@ class ConsoleFilter(logging.Filter):
         return False
 
 
-def build_run_id(run_name: str | None = None) -> str:
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    prefix = _sanitize_run_name(run_name)
-    return f"{prefix}-{stamp}" if prefix else stamp
+def build_run_id() -> str:
+    return datetime.now().strftime("%Y%m%d-%H%M%S")
 
 
-def build_log_session(log_dir: str, run_name: str | None) -> LauncherLogSession:
-    run_id = build_run_id(run_name)
+def build_log_session(log_dir: str) -> LauncherLogSession:
+    run_id = build_run_id()
     run_dir = os.path.join(log_dir, run_id)
     os.makedirs(run_dir, exist_ok=True)
     return LauncherLogSession(
@@ -208,7 +197,6 @@ def cleanup_old_log_runs(log_dir: str, keep_runs: int = 20) -> None:
 def setup_launcher_logging(
     *,
     log_dir: str,
-    run_name: str | None,
     console_level: str = "INFO",
     file_level: str = "DEBUG",
     backup_count: int = 0,
@@ -225,7 +213,7 @@ def setup_launcher_logging(
     """
     os.makedirs(log_dir, exist_ok=True)
 
-    session = build_log_session(log_dir, run_name)
+    session = build_log_session(log_dir)
     root = logging.getLogger()
     root.setLevel(logging.DEBUG)
     _reset_root_handlers(root)
