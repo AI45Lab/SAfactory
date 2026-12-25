@@ -1,0 +1,37 @@
+name: Docs Check
+
+on:
+  pull_request:
+    branches:
+      - v2
+
+permissions:
+  contents: read
+
+jobs:
+  docs-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: docs/package-lock.json
+
+      - name: Install VitePress dependencies
+        run: npm --prefix docs ci
+
+      - name: Build VitePress site (dead-link & markdown check)
+        run: npm --prefix docs run docs:build
+
+      - name: Check CN/EN doc sync and Code -> Doc impact
+        run: |
+          python3 scripts/check_docs_pr.py \
+            --base "${{ github.event.pull_request.base.sha }}" \
+            --head "${{ github.event.pull_request.head.sha }}"

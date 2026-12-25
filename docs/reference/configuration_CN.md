@@ -9,7 +9,7 @@ Safactory 有几类明确的配置入口：
 5. 可选的 `--rjob-config` 全局 RJob 配置。
 6. 可选的 `--sandbox-config` 全局 Sandbox 配置。
 
-`--mode` 支持 `docker`、`rjob` 和 `sandbox`。第三种运行时详见 [Sandbox 模式](sandbox-mode_CN.md)。
+`--mode` 支持 `docker`、`rjob` 和 `sandbox`。第三种运行时详见 [Sandbox 模式](../internal/sandbox-mode_CN.md)。
 
 本地 SQLite 运行时，gateway 和 launcher 必须共享同一个 DB URI。
 

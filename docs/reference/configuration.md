@@ -9,7 +9,7 @@ Safactory v2 uses several explicit configuration surfaces:
 5. Optional global RJob config passed with `--rjob-config`.
 6. Optional global Sandbox config passed with `--sandbox-config`.
 
-`--mode` accepts `docker`, `rjob`, or `sandbox`. See [Sandbox mode](sandbox-mode.md) for the third runtime.
+`--mode` accepts `docker`, `rjob`, or `sandbox`. See [Sandbox mode](../internal/sandbox-mode.md) for the third runtime.
 
 For a local SQLite run, gateway and launcher must share the same DB URI.
 
