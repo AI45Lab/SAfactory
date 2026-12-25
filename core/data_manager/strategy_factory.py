@@ -43,11 +43,6 @@ class StorageFactory:
 
 
 StorageFactory.register_lazy(
-    "sqlite",
-    "core.data_manager.strategy.sqlite_strategy_impl",
-    "SqliteStrategy",
-)
-StorageFactory.register_lazy(
     "cloud",
     "core.data_manager.strategy.cloud_strategy_impl",
     "CloudStrategy",

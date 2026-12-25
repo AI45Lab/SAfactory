@@ -56,7 +56,7 @@ class TelemetryRecorder:
     def __init__(self, cfg: GatewayConfig, storage: GatewayStorage):
         self.cfg = cfg
         self.storage = storage
-        self._async_writes = bool(cfg.storage_type == "cloud" and cfg.telemetry_async_cloud_writes)
+        self._async_writes = bool(cfg.telemetry_async_cloud_writes)
         writer_count = int(cfg.telemetry_writer_count) if self._async_writes else 1
         queue_capacity = max(writer_count, int(cfg.max_queue_size))
         base_capacity, extra = divmod(queue_capacity, writer_count)
@@ -76,9 +76,6 @@ class TelemetryRecorder:
         self._duration_count: defaultdict[tuple[str, str], int] = defaultdict(int)
         self._ttft_sum_ms: defaultdict[str, float] = defaultdict(float)
         self._ttft_count: defaultdict[str, int] = defaultdict(int)
-        self._session_truncated_total: defaultdict[str, int] = defaultdict(int)
-        self._synthetic_stop_total: defaultdict[str, int] = defaultdict(int)
-        self._truncated_sessions: set[tuple[str | None, str, str]] = set()
         self._latest_success_step: dict[tuple[str | None, str, str], int] = {}
         self._failed_sessions: set[tuple[str | None, str]] = set()
         self._pending_sessions: dict[tuple[str | None, str], _SessionPending] = {}
@@ -156,7 +153,6 @@ class TelemetryRecorder:
     ) -> None:
         record = await self._build_record(
             ctx=ctx,
-            binding=binding,
             target=target,
             request_body=request_body,
             response_body=response_body,
@@ -194,7 +190,6 @@ class TelemetryRecorder:
     ) -> None:
         record = await self._build_record(
             ctx=ctx,
-            binding=binding,
             target=target,
             request_body=request_body,
             response_body=response_body,
@@ -248,29 +243,13 @@ class TelemetryRecorder:
                 raise RuntimeError("Cannot clear a session with pending telemetry writes")
             seq_keys = [key for key in self._seq_by_session_model if key[0] == job_id and key[1] in targets]
             latest_keys = [key for key in self._latest_success_step if key[0] == job_id and key[1] in targets]
-            truncated_keys = [key for key in self._truncated_sessions if key[0] == job_id and key[1] in targets]
             for key in seq_keys:
                 self._seq_by_session_model.pop(key, None)
             for key in latest_keys:
                 self._latest_success_step.pop(key, None)
-            for key in truncated_keys:
-                self._truncated_sessions.discard(key)
             failed_keys = self._failed_sessions.intersection((job_id, sid) for sid in targets)
             self._failed_sessions.difference_update(failed_keys)
-            return len(seq_keys) + len(latest_keys) + len(truncated_keys) + len(failed_keys)
-
-    async def record_synthetic_stop(
-        self,
-        ctx: GatewayRequestContext,
-        binding: GatewaySessionBinding,
-        reason: str,
-    ) -> None:
-        async with self._lock:
-            self._synthetic_stop_total[reason] += 1
-            truncated_key = (ctx.job_id, ctx.session_id, ctx.requested_model)
-            if binding.is_model_truncated(ctx.requested_model) and truncated_key not in self._truncated_sessions:
-                self._truncated_sessions.add(truncated_key)
-                self._session_truncated_total[binding.model_truncate_reason(ctx.requested_model) or reason] += 1
+            return len(seq_keys) + len(latest_keys) + len(failed_keys)
 
     async def _writer_loop(self, writer_index: int) -> None:
         queue = self._queues[writer_index]
@@ -356,8 +335,6 @@ class TelemetryRecorder:
                 "ttft_sum_ms": dict(self._ttft_sum_ms),
                 "ttft_count": dict(self._ttft_count),
                 "dropped_by_reason": dict(self.dropped_by_reason),
-                "session_truncated_total": dict(self._session_truncated_total),
-                "synthetic_stop_total": dict(self._synthetic_stop_total),
             }
 
     async def _record_binding(
@@ -409,8 +386,7 @@ class TelemetryRecorder:
             try:
                 await self._write_record(binding, record)
             except Exception:
-                if self.cfg.storage_type == "cloud":
-                    await self._drop("write_failed", (binding, record))
+                await self._drop("write_failed", (binding, record))
                 raise
             self.flushed_total += 1
             log.info(
@@ -483,17 +459,13 @@ class TelemetryRecorder:
         writer_index: int,
     ) -> None:
         records: list[tuple[GatewaySessionBinding, GatewayTelemetryRecord]] = []
-        cloud = self.cfg.storage_type == "cloud"
         error = None
         # A barrier divides independent writes. Attribute loss only to the
         # failed write, and continue draining other sessions on this writer.
         for item in (*items, None):
             if isinstance(item, tuple):
-                if error is not None and not cloud:
-                    await self._drop("write_failed", item)
-                    continue
                 records.append(item)
-                if self._async_writes or not cloud:
+                if self._async_writes:
                     continue
             if records:
                 try:
@@ -509,10 +481,7 @@ class TelemetryRecorder:
                             self._finish_pending(binding, record)
                 records = []
             if isinstance(item, _SessionFlushBarrier) and not item.future.done():
-                if error is not None and not cloud:
-                    item.future.set_exception(error)
-                else:
-                    item.future.set_result(None)
+                item.future.set_result(None)
         if error is not None:
             raise error
 
@@ -593,8 +562,7 @@ class TelemetryRecorder:
             return
         binding, record = item
         async with self._lock:
-            if self.cfg.storage_type == "cloud":
-                self._failed_sessions.add((record.job_id or binding.job_id, record.session_id))
+            self._failed_sessions.add((record.job_id or binding.job_id, record.session_id))
             if self._async_writes:
                 self._finish_pending(binding, record)
             self.dropped_total += 1
@@ -605,7 +573,6 @@ class TelemetryRecorder:
         self,
         *,
         ctx: GatewayRequestContext,
-        binding: GatewaySessionBinding,
         target: LLMRouteTarget | None,
         request_body: dict[str, Any],
         response_body: dict[str, Any] | None,
@@ -628,15 +595,6 @@ class TelemetryRecorder:
         output_bytes = stream_stats.output_bytes if stream_stats else None
         client_cancelled = stream_stats.client_cancelled if stream_stats else False
         upstream_cancelled = stream_stats.upstream_cancelled if stream_stats else False
-        is_truncated = self.cfg.max_steps >= 0 and ctx.llm_step_index == self.cfg.max_steps
-        if is_truncated:
-            binding.mark_model_truncated(ctx.requested_model, "max_steps_reached", completed_at)
-            await self._record_truncated_session(
-                ctx.job_id,
-                ctx.session_id,
-                ctx.requested_model,
-                "max_steps_reached",
-            )
 
         return GatewayTelemetryRecord(
             event_type="gateway_inference",
@@ -688,11 +646,6 @@ class TelemetryRecorder:
             created_at=ctx.created_at,
             completed_at=completed_at,
             llm_step_index=ctx.llm_step_index,
-            max_steps=self.cfg.max_steps,
-            is_truncated=is_truncated,
-            is_session_completed=is_truncated,
-            truncate_reason="max_steps_reached" if is_truncated else None,
-            synthetic_stop=ctx.synthetic_stop,
             job_id=ctx.job_id,
         )
 
@@ -705,16 +658,6 @@ class TelemetryRecorder:
         if policy == "sampled":
             return random.random() < self.cfg.payload_sample_rate
         return False
-
-    async def _record_truncated_session(
-        self, job_id: str | None, session_id: str, model: str, reason: str,
-    ) -> None:
-        async with self._lock:
-            key = (job_id, session_id, model)
-            if key in self._truncated_sessions:
-                return
-            self._truncated_sessions.add(key)
-            self._session_truncated_total[reason] += 1
 
 
 def _status_error_type(status_code: int) -> str:

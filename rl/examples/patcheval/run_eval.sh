@@ -21,7 +21,7 @@ PATCH_EVAL_ANTHROPIC_INTERLEAVED_THINKING=${PATCH_EVAL_ANTHROPIC_INTERLEAVED_THI
 PATCH_EVAL_TASK_LIMIT=${PATCH_EVAL_TASK_LIMIT:-0}
 PATCH_EVAL_POOL_SIZE=${PATCH_EVAL_POOL_SIZE:-5}
 PATCH_EVAL_DOCKER_STARTUP_CONCURRENCY=${PATCH_EVAL_DOCKER_STARTUP_CONCURRENCY:-3}
-PATCH_EVAL_STORAGE_TYPE=${PATCH_EVAL_STORAGE_TYPE:-sqlite}
+PATCH_EVAL_STORAGE_TYPE=${PATCH_EVAL_STORAGE_TYPE:-cloud}
 PATCH_EVAL_IMAGE_ARCHIVE_DIR=${PATCH_EVAL_IMAGE_ARCHIVE_DIR:-/mnt/shared-storage-user/evobox-share/leishanzhe/dataset/patcheval-images}
 PATCH_EVAL_OFFICIAL_RUNTIME_DIR=${PATCH_EVAL_OFFICIAL_RUNTIME_DIR:-/mnt/shared-storage-user/evobox-share/leishanzhe/dataset/patcheval-runtime}
 PATCH_EVAL_SHARED_TMP=${PATCH_EVAL_SHARED_TMP:-/mnt/shared-storage-user/evobox-share/leishanzhe/dataset/patcheval-tmp}
@@ -33,7 +33,7 @@ GATEWAY_HOST=${GATEWAY_HOST:-$(hostname -I | awk '{print $1}')}
 PATCH_EVAL_NO_PROXY=${PATCH_EVAL_NO_PROXY:-host.docker.internal,localhost,127.0.0.1,::1,${GATEWAY_HOST},10.0.0.0/8,100.96.0.0/12,.pjlab.org.cn}
 
 case "${PATCH_EVAL_STORAGE_TYPE}" in
-  sqlite|cloud) ;;
+  cloud) ;;
   *) echo "Unsupported PATCH_EVAL_STORAGE_TYPE: ${PATCH_EVAL_STORAGE_TYPE}" >&2; exit 2 ;;
 esac
 
@@ -80,17 +80,13 @@ cp \
   "${OFFICIAL_SOURCE}/exp_agent/claudecode/templates/default.md" \
   "${PATCH_EVAL_OFFICIAL_RUNTIME_DIR}/exp_agent/claudecode/templates/default.md"
 
-model_slug="${PATCH_EVAL_MODEL//\//_}"
-model_slug="${model_slug//:/_}"
 run_id="${PATCH_EVAL_RUN_ID:-$(date +%Y%m%d-%H%M%S)}"
-PATCH_EVAL_DB=${PATCH_EVAL_DB:-${SCRIPT_DIR}/patcheval_${model_slug}_${run_label}_${run_id}.db}
 GENERATED_DIR=${PATCH_EVAL_GENERATED_DIR:-${PATCH_EVAL_SHARED_TMP}/safactory-patcheval-${run_label}-${run_id}}
 GATEWAY_CONFIG="${PATCH_EVAL_SHARED_TMP}/safactory-patcheval-gateway-${run_id}.yaml"
 GATEWAY_LOG="${SCRIPT_DIR}/logs/gateway-${run_id}.log"
 
-mkdir -p "${GENERATED_DIR}" "$(dirname -- "${PATCH_EVAL_DB}")"
+mkdir -p "${GENERATED_DIR}"
 
-PATCH_EVAL_DB="${PATCH_EVAL_DB}" \
 PATCH_EVAL_API_BASE="${PATCH_EVAL_API_BASE}" \
 PATCH_EVAL_API_KEY="${PATCH_EVAL_API_KEY}" \
 PATCH_EVAL_MODEL="${PATCH_EVAL_MODEL}" \
@@ -103,17 +99,13 @@ import os
 from pathlib import Path
 import yaml
 
-db = Path(os.environ["PATCH_EVAL_DB"]).expanduser().resolve()
 storage_type = os.environ["PATCH_EVAL_STORAGE_TYPE"]
 config = {
     "listen_host": "0.0.0.0",
     "listen_port": int(os.environ["PATCH_EVAL_GATEWAY_PORT"]),
     "base_session_path": "/v1/sessions",
-    "max_steps": -1,
     "storage_type": storage_type,
-    "storage_config": (
-        {"db_url": f"sqlite:///{db}"} if storage_type == "sqlite" else {}
-    ),
+    "storage_config": {},
     "llm_routes": {
         os.environ["PATCH_EVAL_MODEL"]: {
             "base_url": os.environ["PATCH_EVAL_API_BASE"].rstrip("/") + "/",
@@ -184,15 +176,7 @@ echo "PatchEval baseline: ${PATCH_EVAL_BASELINE}"
 echo "PatchEval setting: ${run_label}"
 echo "Model: ${PATCH_EVAL_MODEL}"
 echo "Storage type: ${PATCH_EVAL_STORAGE_TYPE}"
-if [[ "${PATCH_EVAL_STORAGE_TYPE}" == "sqlite" ]]; then
-  echo "Results DB: ${PATCH_EVAL_DB}"
-fi
 echo "Generated config: ${GENERATED_DIR}"
-
-launcher_storage_args=(--storage-type "${PATCH_EVAL_STORAGE_TYPE}")
-if [[ "${PATCH_EVAL_STORAGE_TYPE}" == "sqlite" ]]; then
-  launcher_storage_args+=(--db-path "sqlite:///${PATCH_EVAL_DB}")
-fi
 
 "${PYTHON_BIN}" launcher.py \
   --mode docker \
@@ -211,9 +195,8 @@ fi
   --gateway-base-url "http://${GATEWAY_HOST}:${PATCH_EVAL_GATEWAY_PORT}/v1/sessions" \
   --llm-model "${PATCH_EVAL_MODEL}" \
   --llm-temperature 0 \
-  "${launcher_storage_args[@]}" \
+  --storage-type "${PATCH_EVAL_STORAGE_TYPE}" \
   --pool-size "${PATCH_EVAL_POOL_SIZE}" \
   --max-workers "${PATCH_EVAL_POOL_SIZE}" \
-  --max-steps 1 \
   --enable-evaluation \
   --no-circuit-breaker

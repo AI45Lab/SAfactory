@@ -15,11 +15,9 @@ from gateway.config import load_gateway_config
 
 DEPENDENCY_WARNING_LOGGERS = (
     "aiohttp",
-    "aiosqlite",
     "asyncio",
     "httpcore",
     "httpx",
-    "tortoise",
     "urllib3",
 )
 

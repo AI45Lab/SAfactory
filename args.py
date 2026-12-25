@@ -30,16 +30,10 @@ def parse_simulation_args(argv: Sequence[str] | None = None) -> argparse.Namespa
     parser.add_argument("--agent-config", type=str, default=None, help="Single agent YAML config")
     parser.add_argument("--agent-start-config", type=str, default=None, help="Agent container startup YAML config")
     parser.add_argument("--agent-root", type=str, default="env", help="Directory scanned for agent YAML configs")
-    parser.add_argument("--storage-type", type=str, default="sqlite", choices=["sqlite", "cloud"])
+    parser.add_argument("--storage-type", default="cloud", choices=["cloud"])
     parser.add_argument(
         "--sub-job-size", type=int, default=None,
         help="Sessions per Cloud sub job, in dataset order. Omit to keep a single job.",
-    )
-    parser.add_argument(
-        "--db-path",
-        type=str,
-        default=None,
-        help="SQLite storage DB URI. Cloud storage ignores this and uses wt-data-gateway defaults.",
     )
     parser.add_argument(
         "--rebuild-table",
@@ -110,7 +104,7 @@ def parse_simulation_args(argv: Sequence[str] | None = None) -> argparse.Namespa
         action=argparse.BooleanOptionalAction,
         default=True,
         help=(
-            "Whether to remove rollout Docker containers after evaluation or rollout finishes. "
+            "Whether to remove rollout Docker containers when the episode finishes. "
             "Use --no-cleanup-docker-container to keep containers for debugging."
         ),
     )
@@ -221,7 +215,6 @@ def parse_simulation_args(argv: Sequence[str] | None = None) -> argparse.Namespa
         default=60.0,
         help="Timeout for optional per-container cleanup and healthcheck commands.",
     )
-    parser.add_argument("--max-steps", type=int, default=1000)
     parser.add_argument("--llm-model", type=str, default="default")
     parser.add_argument("--llm-temperature", type=float, default=0.3)
     parser.add_argument("--rl-group-size", type=int, default=0)
@@ -245,11 +238,8 @@ def parse_simulation_args(argv: Sequence[str] | None = None) -> argparse.Namespa
         "--enable-evaluation",
         dest="evaluation_enabled",
         action="store_true",
-        default=False,
-        help=(
-            "Enable evaluator flow after rollout. When disabled, rollout containers are released immediately "
-            "after rollout according to --cleanup-docker-container."
-        ),
+        default=True,
+        help="Rule evaluation always runs after rollout. Accepted for compatibility.",
     )
     parser.add_argument(
         "--circuit-breaker",
@@ -265,7 +255,6 @@ def parse_simulation_args(argv: Sequence[str] | None = None) -> argparse.Namespa
     parser.add_argument("--circuit-breaker-consecutive-empty-inputs", type=int, default=5)
 
     parser.add_argument("--log-dir", type=str, default="logs")
-    parser.add_argument("--run-name", type=str, default="")
     parser.add_argument("--console-log-level", type=str, default="INFO")
     parser.add_argument("--file-log-level", type=str, default="DEBUG")
     parser.add_argument("--log-backup-count", type=int, default=20)

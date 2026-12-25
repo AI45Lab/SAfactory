@@ -8,7 +8,6 @@ import time
 import uuid
 import base64
 import tempfile
-from dataclasses import replace
 from typing import List, Dict, Optional, Any, Set
 from datetime import date
 
@@ -28,10 +27,9 @@ S3Uploader = None
 S3Downloader = None
 
 _WT_SDK_IMPORT_ERROR = (
-    "Cloud storage requires the optional private dependency "
+    "Cloud storage requires the private dependency "
     "wt-data-platform-sdk, which provides the wt_sdk package. "
-    "Install the cloud dependency after configuring repository credentials "
-    "or run with --storage-type sqlite to avoid this dependency."
+    "Configure repository credentials and install requirements-cloud.txt."
 )
 
 
@@ -364,10 +362,7 @@ class CloudStrategy(StorageStrategy):
             "flush_count": 0,
         }
 
-        # In-memory caches
         self._env_configs: Dict[str, Dict] = {}
-        self._record_job_ids: Dict[str, Optional[str]] = {}
-        self._record_session_ids: Dict[str, str] = {}
 
     async def init(self):
         """Initialize cloud clients"""
@@ -566,25 +561,6 @@ class CloudStrategy(StorageStrategy):
             if self._env_configs.pop(env_id, None) is not None:
                 removed += 1
         return removed
-
-    async def clear_session_cache(self, session_ids: List[str], *, job_id: Optional[str] = None) -> int:
-        """Forget inserted-record routing for these sessions, leaving cloud rows intact."""
-        targets = set(session_ids)
-        record_ids = [
-            record_id
-            for record_id, session_id in self._record_session_ids.items()
-            if session_id in targets and (job_id is None or self._record_job_ids.get(record_id) == job_id)
-        ]
-        for record_id in record_ids:
-            self._record_job_ids.pop(record_id, None)
-            self._record_session_ids.pop(record_id, None)
-        return len(record_ids)
-
-    def _remember_record_job(self, record_id: str, job_id: str) -> None:
-        # The SDK identifies rows by (job_id, id). An ID seen in two jobs
-        # cannot safely route a later update without an explicit job.
-        if self._record_job_ids.setdefault(record_id, job_id) != job_id:
-            self._record_job_ids[record_id] = None
 
     async def list_environment_rows(self, query: EnvironmentQuery) -> List[Dict[str, Any]]:
         """Read environment rows from the authoritative config store."""
@@ -914,11 +890,6 @@ class CloudStrategy(StorageStrategy):
             record, record_id = self._landing_record_from_row(row)
             records.append(record)
             record_ids.append(record_id)
-            job_id = str(row.get("job_id") or self.job_id)
-            if job_id and not row.get("sub_job_id"):
-                self._remember_record_job(record_id, job_id)
-                if row.get("session_id"):
-                    self._record_session_ids[record_id] = str(row["session_id"])
         if self._enable_buffer:
             await self._buffer_records(records)
         else:
@@ -947,8 +918,6 @@ class CloudStrategy(StorageStrategy):
             record, record_id = self._landing_record_from_row(row)
             records.append(record)
             record_ids.append(record_id)
-            if not row.get("sub_job_id"):
-                self._remember_record_job(record_id, str(row["job_id"]))
 
         upsert = getattr(self.client, "upsert_landing_batch", None)
         if not callable(upsert):
@@ -1002,8 +971,6 @@ class CloudStrategy(StorageStrategy):
                 values["meta_json"] = json.dumps(meta_json, ensure_ascii=False, default=str)
             records.append(LandingRecord(**values))
             record_ids.append(record_id)
-            if not row.get("sub_job_id"):
-                self._remember_record_job(record_id, job_id)
 
         upsert = getattr(self.client, "upsert_landing_batch", None)
         if not callable(upsert):
@@ -1096,86 +1063,12 @@ class CloudStrategy(StorageStrategy):
                 row["meta_json"] = meta_json
                 row["request"] = meta_json.get("request")
             rows.append(row)
-            if not query.job_id and row.get("record_id") and row.get("job_id"):
-                self._remember_record_job(str(row["record_id"]), str(row["job_id"]))
         rows.sort(key=lambda row: (
             int(row.get("step_id") or 0),
             str(row.get("created_at") or ""),
             str(row.get("record_id") or ""),
         ), reverse=query.latest_first)
         return rows
-
-    async def update_session_step_rows(
-        self,
-        query: SessionStepQuery,
-        updates: Dict[str, Any],
-    ) -> int:
-        await self.init()
-        if self._enable_buffer:
-            await self._flush_records()
-
-        record_ids = tuple(dict.fromkeys(query.record_ids))
-        if query.record_id:
-            if record_ids and query.record_id not in record_ids:
-                return 0
-            record_ids = ()
-        query = replace(query, record_ids=record_ids)
-        ids_to_route = (query.record_id,) if query.record_id else record_ids
-        if query.job_id or not ids_to_route:
-            return await self._update_landing_rows(query, updates)
-
-        # Resolve the entire batch before writing. A partially cached batch
-        # must not turn into a cross-job update or a partially applied update.
-        by_job: Dict[str, List[str]] = {}
-        for record_id in ids_to_route:
-            job_id = self._record_job_ids.get(record_id)
-            if not job_id:
-                raise ValueError(f"job_id is required for record {record_id!r} without a unique cached job")
-            by_job.setdefault(job_id, []).append(record_id)
-        updated = 0
-        for job_id, ids in by_job.items():
-            scoped = replace(query, job_id=job_id, record_ids=() if query.record_id else tuple(ids))
-            updated += await self._update_landing_rows(scoped, updates)
-        return updated
-
-    async def _update_landing_rows(
-        self, query: SessionStepQuery, updates: Dict[str, Any]
-    ) -> int:
-        clauses: List[str] = []
-        if query.job_id:
-            clauses.append(f"job_id = '{_escape_sql_literal(query.job_id)}'")
-        if query.session_id:
-            clauses.append(f"session_id = '{_escape_sql_literal(query.session_id)}'")
-        if query.session_ids:
-            values = ", ".join(f"'{_escape_sql_literal(item)}'" for item in query.session_ids)
-            clauses.append(f"session_id IN ({values})")
-        if query.record_id:
-            clauses.append(f"id = '{_escape_sql_literal(query.record_id)}'")
-        if query.record_ids:
-            values = ", ".join(f"'{_escape_sql_literal(item)}'" for item in query.record_ids)
-            clauses.append(f"id IN ({values})")
-        if query.step_id is not None:
-            clauses.append(f"step_id = {int(query.step_id)}")
-        if query.llm_model:
-            clauses.append(f"agent_model = '{_escape_sql_literal(query.llm_model)}'")
-        if not clauses:
-            raise ValueError("cloud session-step update requires at least one filter")
-        filter_query = " AND ".join(clauses)
-        normalized = self._normalize_session_step_updates_for_cloud(
-            updates,
-            filter_query=filter_query,
-            job_id=query.job_id,
-        )
-        if not normalized:
-            return 0
-        await self._timed_db_call(
-            "update_landing",
-            self.client.update_landing,
-            filter_query,
-            normalized,
-            trace_context={"job_id": query.job_id, "field_count": len(normalized)},
-        )
-        return len(query.record_ids) or int(bool(query.record_id)) or 1
 
     def _normalize_env_config(self, config: Dict[str, Any]) -> Dict[str, Any]:
         row = dict(config)
@@ -1202,8 +1095,6 @@ class CloudStrategy(StorageStrategy):
             self.env_manager.close()
 
         self._env_configs.clear()
-        self._record_job_ids.clear()
-        self._record_session_ids.clear()
         self.client = None
         self.env_manager = None
         self.s3_uploader = None
@@ -1214,98 +1105,6 @@ class CloudStrategy(StorageStrategy):
     def buffer_stats(self) -> Optional[dict]:
         """Get buffer statistics"""
         return self._stats if self._enable_buffer else None
-
-    def _normalize_session_step_updates_for_cloud(
-        self,
-        updates: Dict[str, Any],
-        *,
-        filter_query: str,
-        job_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        if not updates:
-            return {}
-
-        direct_field_map = {
-            "session_id": "session_id",
-            "step_id": "step_id",
-            "env_id": "env_id",
-            "env_name": "env_name",
-            "group_id": "group_id",
-            "llm_model": "agent_model",
-            "step_reward": "step_reward",
-            "reward": "reward",
-            "total_reward": "reward",
-            "is_terminal": "is_terminal",
-            "is_truncated": "is_truncated",
-            "truncated": "is_truncated",
-            "is_session_completed": "is_session_completed",
-            "is_trainable": "is_trainable",
-        }
-        blocked_fields = {"id", "created_at", "job_id", "sub_job_id", "source_updated_at", "serving_updated_at"}
-
-        normalized: Dict[str, Any] = {}
-        for field, value in updates.items():
-            if field in blocked_fields:
-                raise ValueError(f"SessionStep field cannot be updated in cloud mode: {field}")
-            if field == "messages":
-                normalized["messages"] = self._messages_to_landing_value(value)
-            elif field == "response":
-                normalized["response"] = self._response_to_landing_value(value)
-            elif field == "request":
-                continue
-            elif field == "meta_json":
-                normalized["meta_json"] = json.dumps(
-                    _meta_json_object(value),
-                    ensure_ascii=False,
-                )
-            elif field in direct_field_map:
-                normalized[direct_field_map[field]] = value
-            else:
-                raise ValueError(f"Unknown SessionStep field for cloud update: {field}")
-
-        if "request" in updates:
-            if "meta_json" in normalized:
-                meta_json = _meta_json_object(normalized["meta_json"])
-            else:
-                meta_json = self._load_existing_meta_json(
-                    filter_query,
-                    job_id=job_id,
-                )
-            meta_json["request"] = updates["request"]
-            normalized["meta_json"] = json.dumps(meta_json, ensure_ascii=False)
-
-        return normalized
-
-    def _load_existing_meta_json(
-        self,
-        filter_query: str,
-        *,
-        job_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        meta_json: Dict[str, Any] = {"source": "AIEvoBox"}
-        if not job_id:
-            log.warning(
-                "Loading landing meta_json without job_id; "
-                "falling back to an all-bucket HASH query"
-            )
-        rows = self.client.query_data(
-            filter_query=filter_query,
-            limit=1,
-            columns=["meta_json"],
-            checkout_latest=True,
-            deserialize_json=True,
-        )
-
-        if not rows:
-            return meta_json
-
-        raw_meta = rows[0].get("meta_json")
-        if not raw_meta:
-            return meta_json
-
-        meta_json.update(_meta_json_object(raw_meta))
-
-        return meta_json
 
     def _messages_to_landing_value(self, value: Any) -> Optional[str]:
         if value is None:

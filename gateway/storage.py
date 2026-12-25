@@ -71,50 +71,40 @@ class GatewayStorage:
         if not job_id:
             raise ValueError("Gateway session requires a job_id")
 
-        try:
-            if job_id not in self._needs_env_config:
-                # Another replica or a direct client may not have run our preflight.
-                async with self._job_probe_locks[job_id]:
-                    if job_id not in self._needs_env_config:
-                        self._needs_env_config[job_id] = await self._has_environment_rows(job_id)
-            async with binding.environment_lock:
-                if not self._needs_env_config[job_id]:
-                    binding.sub_job_id = job_id
-                    binding.dataset = None
-                    binding.environment_checked = False
-                    return
-                if binding.environment_checked:
-                    return
-                rows = await self.data_manager.list_environment_rows(
-                    job_id=job_id, env_id=binding.session_id, is_deleted=False, limit=1,
-                )
-                if not rows:
-                    if self.cfg.storage_type == "cloud":
-                        raise ValueError(f"Missing environment for job={job_id} session={binding.session_id}")
-                    return
-                row = rows[0]
-                params = _json_loads(row.get("env_params"))
-                if not isinstance(params, dict):
-                    params = {}
-                internal = params.get(SAFACTORY_INTERNAL_ENV_KEY)
-                if not isinstance(internal, dict):
-                    internal = {}
-                sub_job_id = job_id
-                if self.cfg.storage_type == "cloud":
-                    sub_job_id = internal.get("sub_job_id", job_id)
-                    if sub_job_id not in (row.get("sub_job_ids") or [job_id]):
-                        raise ValueError(f"Invalid sub_job_id for job={job_id} session={binding.session_id}")
-                binding.sub_job_id = sub_job_id
-                binding.env_name = row.get("env_name")
-                binding.group_id = row.get("group_id")
-                binding.dataset = params.get("dataset")
-                binding.harness = internal.get("harness")
-                binding.environment_checked = True
-        except Exception:
-            # A failed cloud lookup cannot safely fall back to the parent job.
-            if self.cfg.storage_type == "cloud":
-                raise
-            log.exception("Gateway environment lookup failed: job_id=%s session_id=%s", job_id, binding.session_id)
+        if job_id not in self._needs_env_config:
+            # Another replica or a direct client may not have run our preflight.
+            async with self._job_probe_locks[job_id]:
+                if job_id not in self._needs_env_config:
+                    self._needs_env_config[job_id] = await self._has_environment_rows(job_id)
+        async with binding.environment_lock:
+            if not self._needs_env_config[job_id]:
+                binding.sub_job_id = job_id
+                binding.dataset = None
+                binding.environment_checked = False
+                return
+            if binding.environment_checked:
+                return
+            rows = await self.data_manager.list_environment_rows(
+                job_id=job_id, env_id=binding.session_id, is_deleted=False, limit=1,
+            )
+            if not rows:
+                raise ValueError(f"Missing environment for job={job_id} session={binding.session_id}")
+            row = rows[0]
+            params = _json_loads(row.get("env_params"))
+            if not isinstance(params, dict):
+                params = {}
+            internal = params.get(SAFACTORY_INTERNAL_ENV_KEY)
+            if not isinstance(internal, dict):
+                internal = {}
+            sub_job_id = internal.get("sub_job_id", job_id)
+            if sub_job_id not in (row.get("sub_job_ids") or [job_id]):
+                raise ValueError(f"Invalid sub_job_id for job={job_id} session={binding.session_id}")
+            binding.sub_job_id = sub_job_id
+            binding.env_name = row.get("env_name")
+            binding.group_id = row.get("group_id")
+            binding.dataset = params.get("dataset")
+            binding.harness = internal.get("harness")
+            binding.environment_checked = True
 
     async def record_inference_step(
         self,
@@ -157,21 +147,18 @@ class GatewayStorage:
                     stored_response: Any = record.response
                     metadata = self._metadata(record)
                     provider_meta: dict[str, Any] | None = None
-                    cloud = self.cfg.storage_type == "cloud"
-                    if cloud and record.endpoint == "messages":
+                    if record.endpoint == "messages":
                         stored_messages, stored_response, provider_meta = _cloud_anthropic_payloads(record)
-                    elif cloud and record.endpoint == "chat/completions":
+                    elif record.endpoint == "chat/completions":
                         stored_messages = _openai_request_messages(
                             _json_loads(record.request), fallback=record.messages,
                         )
                         stored_response = _chat_completion_output(record.response)
-                    elif cloud and record.endpoint == "responses":
+                    elif record.endpoint == "responses":
                         stored_messages = _responses_request_input(_json_loads(record.request))
                         stored_response = _responses_output(record.response)
                     else:
-                        stored_messages = _trajectory_messages(record)
-                        if not cloud:
-                            metadata["weight_version"] = _response_weight_version(record.response)
+                        stored_messages = [dict(message) for message in record.messages]
                     steps.append(build_gateway_step_row(
                         binding=binding,
                         record=record,
@@ -198,9 +185,7 @@ class GatewayStorage:
             raise
 
     async def clear_session_cache(self, session_ids: list[str], *, job_id: str) -> int:
-        removed = await self.data_manager.clear_environment_cache(session_ids, job_id=job_id)
-        removed += await self.data_manager.clear_session_cache(session_ids, job_id=job_id)
-        return removed
+        return await self.data_manager.clear_environment_cache(session_ids, job_id=job_id)
 
     async def close(self) -> None:
         log.info("Gateway storage close begin")
@@ -241,30 +226,11 @@ class GatewayStorage:
             "redaction_policy": record.redaction_policy,
             "payload_sampled": record.payload_sampled,
             "llm_step_index": record.llm_step_index,
-            "max_steps": record.max_steps,
             "is_truncated": record.is_truncated,
             "is_session_completed": record.is_session_completed,
-            "truncate_reason": record.truncate_reason if record.is_truncated else None,
-            "synthetic_stop": record.synthetic_stop,
             "created_at": record.created_at.isoformat(),
             "completed_at": record.completed_at.isoformat(),
         }
-
-
-def _trajectory_messages(record: GatewayTelemetryRecord) -> list[dict[str, Any]]:
-    # A step's messages are the request-side conversation history. The current
-    # assistant output belongs in step.response and will naturally appear in a
-    # later step's messages when the client includes it in the next request.
-    if record.endpoint == "messages":
-        try:
-            return normalize_anthropic_request(record.request)
-        except AnthropicMessageConversionError as exc:
-            log.warning(
-                "Anthropic message normalization skipped: request_id=%s error=%s",
-                record.request_id,
-                exc,
-            )
-    return [dict(message) for message in record.messages]
 
 
 def _cloud_anthropic_payloads(
@@ -395,16 +361,3 @@ def _json_loads(value: Any) -> Any:
         return json.loads(value)
     except (TypeError, json.JSONDecodeError):
         return None
-
-
-def _response_weight_version(response: str) -> Any:
-    parsed = _json_loads(response)
-    payloads = parsed if isinstance(parsed, list) else [parsed]
-    for payload in reversed(payloads):
-        if not isinstance(payload, dict):
-            continue
-        for key in ("metadata", "meta_info"):
-            metadata = payload.get(key)
-            if isinstance(metadata, dict) and metadata.get("weight_version") is not None:
-                return metadata["weight_version"]
-    return None

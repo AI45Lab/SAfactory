@@ -107,27 +107,18 @@ class SimulationFlow:
             raise
 
     async def prepare_storage(self) -> None:
-        storage_config: Dict[str, Any] = {
-            "enable_buffer": self.cfg.enable_buffer,
-            "buffer_size": self.cfg.buffer_size,
-            "flush_interval": self.cfg.flush_interval,
-            "enable_upsert_batching": self.cfg.enable_buffer,
-            "upsert_batch_size": self.cfg.buffer_size,
-            "upsert_flush_interval": _UPSERT_FLUSH_INTERVAL_S,
-            "upsert_queue_size": max(100, self.cfg.buffer_size * 2),
-        }
-        if self.cfg.storage_type == "sqlite":
-            storage_config["db_url"] = self.cfg.db_url
-        else:
-            storage_config.update({
-                "confirm_cloud_delete_job_id": self.cfg.confirm_cloud_delete_job_id,
-                "confirm_production": self.cfg.confirm_production,
-            })
-
         self.data_manager = DataManager(
             job_id=self.cfg.job_id,
             storage_type=self.cfg.storage_type,
-            **storage_config,
+            enable_buffer=self.cfg.enable_buffer,
+            buffer_size=self.cfg.buffer_size,
+            flush_interval=self.cfg.flush_interval,
+            enable_upsert_batching=self.cfg.enable_buffer,
+            upsert_batch_size=self.cfg.buffer_size,
+            upsert_flush_interval=_UPSERT_FLUSH_INTERVAL_S,
+            upsert_queue_size=max(100, self.cfg.buffer_size * 2),
+            confirm_cloud_delete_job_id=self.cfg.confirm_cloud_delete_job_id,
+            confirm_production=self.cfg.confirm_production,
         )
 
         yaml_config_list = []
@@ -361,22 +352,16 @@ class SimulationFlow:
             retry_backoff_s=self.cfg.gateway_close_retry_backoff_s,
         )
         self.reward_committer = RewardCommitter(
-            db_url=self.cfg.db_url,
             storage_type=self.cfg.storage_type,
             data_manager=self.data_manager,
             gateway_client=self.gateway_client,
             llm_model=self.cfg.llm_model,
         )
-        # Native runner rewards still use the environment's rule evaluator when
-        # general evaluation is disabled. Workers decide per lease whether to run it.
         self.evaluation_service = build_evaluation_service(
             trajectory_reader=None,
             max_concurrency=self.cfg.max_workers or self.cfg.warm_pool_size,
         )
-        if self.cfg.evaluation_enabled:
-            log.info("EVAL FLOW enabled: rule evaluator only")
-        else:
-            log.debug("EVAL FLOW disabled except for explicitly requested native runner rewards")
+        log.info("EVAL FLOW enabled: rule evaluator only")
         self.worker_group = SimulationWorkerGroup(
             lease_pool=self.lease_pool,
             data_manager=self.data_manager,
@@ -471,35 +456,3 @@ class SimulationFlow:
                 f"gateway={gateway_storage_type!r} launcher={self.cfg.storage_type!r}. "
                 "Start gateway with the same storage backend used by launcher."
             )
-
-        if self.cfg.storage_type != "sqlite":
-            return
-
-        storage_config = payload.get("storage_config")
-        storage_config = storage_config if isinstance(storage_config, dict) else {}
-        gateway_db_url = str(storage_config.get("db_url") or "").strip()
-        if not gateway_db_url:
-            raise RuntimeError(
-                "gateway ready response does not expose storage_config.db_url. "
-                "Use a gateway build that reports its SQLite DB so evaluator can verify trajectory storage."
-            )
-
-        gateway_db = _normalize_sqlite_db_path(gateway_db_url)
-        launcher_db = _normalize_sqlite_db_path(self.cfg.db_url)
-        if gateway_db != launcher_db:
-            raise RuntimeError(
-                "gateway SQLite DB does not match launcher --db-path; evaluator would read an empty or partial "
-                f"trajectory. gateway={gateway_db} launcher={launcher_db}. "
-                "Set gateway storage_config.db_url to the same value as launcher --db-path."
-            )
-
-
-def _normalize_sqlite_db_path(db_url: str) -> str:
-    value = str(db_url or "").strip()
-    if value.startswith("sqlite://"):
-        value = value[len("sqlite://") :]
-    value = value.split("?", 1)[0]
-    path = Path(value).expanduser()
-    if not path.is_absolute():
-        path = Path.cwd() / path
-    return str(path.resolve(strict=False))

@@ -17,11 +17,10 @@ async def main(argv: Sequence[str] | None = None) -> int:
     args = parse_simulation_args(argv)
     log_session = setup_launcher_logging(
         log_dir=args.log_dir,
-        run_name=args.run_name,
         console_level=args.console_log_level,
         file_level=args.file_log_level,
         backup_count=args.log_backup_count,
-        debug_loggers=["sqlite_strategy", "yaml_aggregator"] if args.debug_log else None,
+        debug_loggers=["cloud_strategy", "yaml_aggregator"] if args.debug_log else None,
     )
 
     log.debug("main log file: %s", log_session.main_log_path)

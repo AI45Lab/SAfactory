@@ -42,7 +42,6 @@ class SimulationRunConfig:
     agent_config: Optional[str]
     agent_start_config: Optional[str]
     storage_type: str
-    db_url: str
     pool_size: int
     warm_pool_size: int
     startup_submit_count: int
@@ -51,7 +50,6 @@ class SimulationRunConfig:
     gateway_base_url: str
     llm_model: str
     llm_temperature: float
-    max_steps: int
     agent_start_timeout_s: float
     docker_bin: str
     docker_pull_policy: str
@@ -89,7 +87,7 @@ class SimulationRunConfig:
     flush_interval: float = 5.0
     rl_group_size: int = 0
     rl_epoch: int = 1
-    evaluation_enabled: bool = False
+    evaluation_enabled: bool = field(default=True, init=False)
     circuit_breaker_enabled: bool = True
     circuit_breaker_window: int = 50
     circuit_breaker_min_samples: int = 20
@@ -137,7 +135,6 @@ class SimulationStartRequest:
     gateway_base_url: str
     model: str
     temperature: float
-    max_steps: int
     storage_type: str
     env_params: Dict[str, Any] = field(default_factory=dict)
     storage_config: Dict[str, Any] = field(default_factory=dict)

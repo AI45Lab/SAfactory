@@ -36,7 +36,7 @@ def scheduler_db_reader(
     conn: Any = None,
 ) -> DataManager:
     """Return the public data boundary; ``conn`` is ignored for compatibility."""
-    if storage_type not in {"sqlite", "cloud"}:
+    if storage_type != "cloud":
         raise ValueError(f"Unknown storage type: {storage_type}")
     return data_manager
 

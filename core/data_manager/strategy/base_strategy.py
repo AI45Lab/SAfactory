@@ -67,10 +67,6 @@ class StorageStrategy(ABC):
         """Clear backend-local environment cache entries, if any."""
         return 0
 
-    async def clear_session_cache(self, session_ids: List[str], *, job_id: Optional[str] = None) -> int:
-        """Clear backend-local session caches without changing persisted rows."""
-        return 0
-
     @abstractmethod
     async def list_environment_rows(self, query: EnvironmentQuery) -> List[Dict[str, Any]]:
         """List environment rows using backend-neutral filters."""
@@ -136,15 +132,6 @@ class StorageStrategy(ABC):
         query: SessionStepQuery,
     ) -> List[Dict[str, Any]]:
         """List raw session-step rows using backend-neutral filters."""
-        pass
-
-    @abstractmethod
-    async def update_session_step_rows(
-        self,
-        query: SessionStepQuery,
-        updates: Dict[str, Any],
-    ) -> int:
-        """Update matching session-step rows with caller-decided field values."""
         pass
 
     @abstractmethod

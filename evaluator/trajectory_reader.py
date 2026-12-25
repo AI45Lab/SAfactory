@@ -9,7 +9,6 @@ from evaluator.eval_types import Trajectory
 from evaluator.trajectory_policy import (
     is_session_sealing_event,
     is_trajectory_step,
-    metadata_from_row,
 )
 
 
@@ -17,33 +16,25 @@ class TrajectoryReader:
     def __init__(
         self,
         *,
-        db_url: str,
-        storage_type: str = "sqlite",
-        data_manager: Any | None = None,
+        data_manager: DataManager,
+        storage_type: str = "cloud",
     ) -> None:
-        self.storage_type = str(storage_type or "sqlite").strip().lower()
-        if self.storage_type not in {"sqlite", "cloud"}:
+        self.storage_type = str(storage_type or "cloud").strip().lower()
+        if self.storage_type != "cloud":
             raise ValueError(f"TrajectoryReader does not support storage type {storage_type!r}")
-        self._owns_data_manager = data_manager is None
         if data_manager is None:
-            if self.storage_type == "cloud":
-                raise ValueError("TrajectoryReader cloud mode requires a data manager")
-            data_manager = DataManager(job_id="", storage_type="sqlite", db_url=db_url)
+            raise ValueError("TrajectoryReader requires a data manager")
         self.data_manager = data_manager
 
     async def read_by_session(self, session_id: str) -> Trajectory:
-        try:
-            init = getattr(self.data_manager, "init", None)
-            if callable(init):
-                await init()
-            rows = await self.data_manager.list_session_steps(
-                session_id,
-                checkout_latest=True,
-            )
-            return self._trajectory_from_rows(session_id, rows)
-        finally:
-            if self._owns_data_manager:
-                await self.data_manager.close()
+        init = getattr(self.data_manager, "init", None)
+        if callable(init):
+            await init()
+        rows = await self.data_manager.list_session_steps(
+            session_id,
+            checkout_latest=True,
+        )
+        return self._trajectory_from_rows(session_id, rows)
 
     async def wait_until_sealed(
         self,
@@ -81,7 +72,7 @@ class TrajectoryReader:
             response = step.get("response") or _last_assistant_content(step.get("messages"))
             if response:
                 final_response = response
-            usage = step.get("tokens_info") if self.storage_type == "cloud" else metadata_from_row(step)
+            usage = step.get("tokens_info")
             if isinstance(usage, dict):
                 for key in token_usage:
                     token_usage[key] += int(usage.get(key) or 0)

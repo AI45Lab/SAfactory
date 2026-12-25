@@ -2,12 +2,10 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from typing import Any
 
 import yaml
-
-DEFAULT_SQLITE_DB_URL = "sqlite://env_trajs.db"
 
 
 @dataclass(frozen=True)
@@ -24,7 +22,6 @@ class GatewayConfig:
     listen_host: str = "0.0.0.0"
     listen_port: int = 8080
     base_session_path: str = "/v1/sessions"
-    max_steps: int = -1
     max_inflight_requests: int = 2048
     max_active_streams: int = 1024
     max_queue_size: int = 4096
@@ -57,7 +54,7 @@ class GatewayConfig:
     drain_timeout_s: int = 30
     session_close_timeout_s: float = 90.0
     session_close_retry_after_s: int = 10
-    storage_type: str = "sqlite"
+    storage_type: str = "cloud"
     storage_config: dict[str, Any] | None = None
     llm_routes: dict[str, LLMRouteConfig] | None = None
     route_probe_timeout_s: float = 15.0
@@ -65,19 +62,13 @@ class GatewayConfig:
 
     def __post_init__(self) -> None:
         storage_type = str(self.storage_type or "").strip().lower()
+        if storage_type != "cloud":
+            raise ValueError("storage_type must be cloud")
         object.__setattr__(self, "storage_type", storage_type)
-        object.__setattr__(
-            self,
-            "storage_config",
-            _storage_config_for(storage_type, self.storage_config),
-        )
+        object.__setattr__(self, "storage_config", _storage_config(self.storage_config))
 
         if not self.base_session_path.startswith("/"):
             raise ValueError("base_session_path must start with '/'")
-        if self.max_steps < -1:
-            raise ValueError("max_steps must be -1 or a non-negative integer")
-        if self.storage_type not in {"sqlite", "cloud"}:
-            raise ValueError("storage_type must be one of: sqlite, cloud")
         if self.telemetry_mode == "durable_async":
             raise ValueError(
                 "telemetry_mode='durable_async' requires a durable outbox and is not implemented yet"
@@ -108,20 +99,13 @@ class GatewayConfig:
             self.route_probe_timeout_s, self.route_registration_timeout_s,
         )):
             raise ValueError("route probe and registration timeouts must be positive")
+
+
 def load_gateway_config(path: str | None = None) -> GatewayConfig:
     file_data = _load_file(path) if path else {}
     cfg = _dict_to_config(file_data)
 
-    storage_config = _storage_config_for(cfg.storage_type, cfg.storage_config)
-    llm_routes = cfg.llm_routes or _default_routes()
-
-    return GatewayConfig(
-        **{
-            **cfg.__dict__,
-            "storage_config": storage_config,
-            "llm_routes": llm_routes,
-        }
-    )
+    return cfg if cfg.llm_routes else replace(cfg, llm_routes=_default_routes())
 
 
 def _load_file(path: str) -> dict[str, Any]:
@@ -161,14 +145,8 @@ def _dict_to_config(data: dict[str, Any]) -> GatewayConfig:
     if "base_session_path" in kwargs:
         kwargs["base_session_path"] = str(kwargs["base_session_path"]).rstrip("/")
 
-    if "max_steps" in kwargs:
-        kwargs["max_steps"] = int(kwargs["max_steps"])
-
     if "telemetry_write_timeout_s" in kwargs:
         kwargs["telemetry_write_timeout_s"] = float(kwargs["telemetry_write_timeout_s"])
-
-    if "storage_type" in kwargs:
-        kwargs["storage_type"] = str(kwargs["storage_type"]).strip().lower()
 
     if "llm_routes" in kwargs:
         kwargs["llm_routes"] = _routes_from_mapping(kwargs["llm_routes"])
@@ -176,7 +154,7 @@ def _dict_to_config(data: dict[str, Any]) -> GatewayConfig:
     return GatewayConfig(**kwargs)
 
 
-def _storage_config_for(storage_type: str, raw: Any) -> dict[str, Any]:
+def _storage_config(raw: Any) -> dict[str, Any]:
     if raw is None:
         storage_config: dict[str, Any] = {}
     elif isinstance(raw, dict):
@@ -184,12 +162,9 @@ def _storage_config_for(storage_type: str, raw: Any) -> dict[str, Any]:
     else:
         raise ValueError("storage_config must be a mapping")
 
-    if storage_type == "sqlite":
-        storage_config.setdefault("db_url", DEFAULT_SQLITE_DB_URL)
-    elif storage_type == "cloud":
-        storage_config.pop("db_url", None)
-        storage_config.pop("env_config_db_url", None)
-
+    # Database URIs come from the same WT SDK environment as the launcher.
+    storage_config.pop("db_url", None)
+    storage_config.pop("env_config_db_url", None)
     return storage_config
 
 

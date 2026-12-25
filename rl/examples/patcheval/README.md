@@ -73,7 +73,7 @@ LLM 输出官方函数级 JSON：`[{"id": "vul_*", "patch": "..."}]`。Runner
 
 ### Environment 输出
 
-Runner 返回补丁和生成阶段 metrics。启用 `--enable-evaluation` 后，
+Runner 返回补丁和生成阶段 metrics。随后，
 `rule_evaluator.py` 调用官方 evaluator：PoC 与单测均通过时
 `raw_score=1`、SAfactory 标准化 reward 为 `10`，否则均为 `0`。该结果直接
 写入当前 trajectory，不再导出补丁或执行批量回写。
@@ -133,11 +133,7 @@ Claude Code Exp1 使用官方 `exp_agent/claudecode/dataset.jsonl` 和
 
 `run_eval.sh` 使用 Gateway 原生 Anthropic Messages/SSE 接口。任务容器中的
 Claude Code 直接请求
-`/v1/sessions/<session_id>/v1/messages`，不再启动 Claude Adapter，也不再经过
-Anthropic → OpenAI → Anthropic 转换。Gateway 透明转发原生流式事件，把实际发往
-Provider 的 JSON body 写入 `session_steps.request`，并把 Provider 返回的原始
-Anthropic SSE 文本写入 `session_steps.response`。SSE 聚合由导出脚本完成；
-Gateway 不再改写请求或构造 Provider Artifact。
+`/v1/jobs/<job_id>/sessions/<session_id>/v1/messages`。Gateway 向客户端转发原生 SSE 事件，聚合流式响应后将请求和响应保存在 Landing 的 `meta_json` 中。`messages` 和 `response` 列保存归一化的输入与输出。
 
 先运行一个样本：
 
@@ -183,8 +179,7 @@ export PATCH_EVAL_TASK_LIMIT=1  # smoke test；全量改为 0
 ```
 
 脚本只负责进程编排，最终执行的仍是标准
-`launcher.py --enable-evaluation`；没有额外的批量评测或结果回写阶段。每次运行
-使用带时间戳的新数据库，路径会在启动时打印。
+`launcher.py --enable-evaluation`；没有额外的批量评测或结果回写阶段。每次运行由 Launcher 生成新的 `job_id`。运行前请配置 [WT SDK 环境变量](../../../docs/guides/S3+LanceDB-storage_CN.md)。
 
 与 OpenRT 相同的标准 SAfactory 启动方式（Gateway 需已单独启动）：
 
@@ -208,7 +203,7 @@ python launcher.py \
   --gateway-base-url http://127.0.0.1:8000/v1/sessions \
   --llm-model YOUR_ROUTE_KEY \
   --enable-evaluation \
-  --db-path sqlite://env_trajs.db \
+  --storage-type cloud \
   --pool-size 5 \
   --max-workers 5
 ```

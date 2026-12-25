@@ -28,7 +28,6 @@ from evaluator.rule_evaluator import discover_rule_eval_spec
 from evaluator.service import EvaluationService
 
 from .agent_start_client import AgentStartClient
-from .session_lifecycle import complete_latest_session_step
 from .simulation_lease_pool import SimulationLeasePool
 from .types import (
     SimulationAgentLease,
@@ -178,8 +177,9 @@ class SimulationWorkerGroup:
         agent_start_client: AgentStartClient,
         cfg: SimulationRunConfig,
         gateway_client: GatewayClient | None = None,
-        evaluation_service: EvaluationService | None = None,
-        reward_committer: RewardCommitter | None = None,
+        *,
+        evaluation_service: EvaluationService,
+        reward_committer: RewardCommitter,
     ) -> None:
         self.lease_pool = lease_pool
         self.data_manager = data_manager
@@ -277,9 +277,6 @@ class SimulationWorkerGroup:
                 return
 
             agent_key = f"{lease.agent_name}_{lease.agent_id}"
-            evaluation_requested = self.cfg.evaluation_enabled or (
-                str(lease.env_params.get("reward_source") or "").strip().lower() == "runner"
-            )
             trace.update_context(
                 agent_key=agent_key,
                 agent_name=lease.agent_name,
@@ -289,12 +286,12 @@ class SimulationWorkerGroup:
                 runtime=lease.runtime,
                 resource_name=lease.resource_name or lease.container_name or lease.container_id,
                 reuse_container=lease.reuse_container,
-                evaluation_enabled=evaluation_requested,
+                evaluation_enabled=True,
             )
             started = time.perf_counter()
             session: SessionContext | None = None
             result: SimulationStartResult | None = None
-            release_reusable: bool | None = None
+            release_reusable = False
             cancelled = False
             gateway_finalized: bool | None = True if self.gateway_client is None else None
             try:
@@ -312,7 +309,6 @@ class SimulationWorkerGroup:
                 request = self._build_start_request(lease, session, worker_id)
                 trace.mark(
                     "start_request_built",
-                    max_steps=request.max_steps,
                     storage_type=request.storage_type,
                     record_mode=request.record_mode,
                 )
@@ -333,11 +329,7 @@ class SimulationWorkerGroup:
                 trace.update_context(gateway_completion_mode=completion_mode)
                 reward_target = None
                 if self.gateway_client is not None:
-                    require_flush = (
-                        self.cfg.storage_type == "cloud"
-                        and completion_mode == "seal"
-                        and (evaluation_requested or result.truncated)
-                    )
+                    require_flush = completion_mode == "seal"
                     with trace.span("gateway_finalize"):
                         gateway_finalized = await self._finalize_gateway_session(
                             result.session_id,
@@ -360,22 +352,7 @@ class SimulationWorkerGroup:
                     result.status = "failed"
                     result.truncated = False
                     result.error_text = result.error_text or "gateway session finalization failed"
-                    release_reusable = False
-                elif completion_mode == "abort":
-                    release_reusable = False
-                elif result.truncated and not evaluation_requested:
-                    # Nothing graded this session, so there is no score to keep.
-                    await self._commit_truncated_without_reward(
-                        result,
-                        lease,
-                        trace,
-                        reward_target=reward_target,
-                        artifacts={"metrics": dict(result.metrics or {})},
-                    )
-                    release_reusable = False
-                elif evaluation_requested:
-                    if self.evaluation_service is None or self.reward_committer is None:
-                        raise RuntimeError("evaluation service and reward committer are required for scoring")
+                elif completion_mode == "seal":
                     with trace.span("eval_discover_rule"):
                         public_env_params = strip_internal_env_params(lease.env_params)
                         eval_spec = discover_rule_eval_spec(
@@ -390,10 +367,6 @@ class SimulationWorkerGroup:
                             agent_key,
                             eval_spec.eval_id,
                         )
-                    else:
-                        log.debug("worker=%d agent=%s has no rule evaluator; skip evaluation", worker_id, agent_key)
-
-                    if eval_spec is not None:
                         eval_request = EvalRequest(
                             job_id=self.cfg.job_id,
                             session_id=result.session_id,
@@ -424,6 +397,7 @@ class SimulationWorkerGroup:
                             result.total_reward = eval_result.normalized_score_10
                             with trace.span("mark_environment_finished"):
                                 await self._finish_scored_environment(lease, eval_result)
+                            release_reusable = result.status == "succeeded"
                         elif result.truncated:
                             # The session ran to the inner limit but produced
                             # no score: keep the trajectory as truncated.
@@ -438,7 +412,6 @@ class SimulationWorkerGroup:
                         else:
                             result.status = "failed"
                             result.error_text = eval_result.error_text or eval_result.reason
-                        release_reusable = result.status == "succeeded" and eval_result.status == "succeeded"
                     elif result.truncated:
                         await self._commit_truncated_without_reward(
                             result,
@@ -450,22 +423,11 @@ class SimulationWorkerGroup:
                                 f"rule evaluator not found for environment {lease.agent_name!r}"
                             ),
                         )
-                        release_reusable = False
                     else:
                         result.status = "failed"
                         result.error_text = (
                             f"rule evaluator not found for environment {lease.agent_name!r}"
                         )
-                        release_reusable = False
-                else:
-                    await complete_latest_session_step(
-                        self.data_manager,
-                        session_id=result.session_id,
-                        job_id=self.cfg.job_id,
-                        llm_model=self.cfg.llm_model,
-                    )
-                    await self.data_manager.mark_environment_finished(lease.agent_id)
-                    release_reusable = None
 
                 with trace.span("store_result"):
                     self._results[agent_key] = _StoredResult(result.status, result.total_reward)
@@ -622,7 +584,6 @@ class SimulationWorkerGroup:
         if self.gateway_client is None:
             return True
         reason = {
-            "complete": "rollout_finished",
             "seal": "rollout_sealed",
             "abort": "system_error",
         }[completion_mode]
@@ -659,7 +620,7 @@ class SimulationWorkerGroup:
 
     async def _recover_cloud_reward_target(self, session_id: str, sub_job_id: str) -> RewardTarget | None:
         """Only a fresh tail read after a confirmed seal can authorize a reward."""
-        assert self.gateway_client is not None and self.reward_committer is not None
+        assert self.gateway_client is not None
         expected = None
         backoff_s = getattr(self.cfg, "gateway_close_retry_backoff_s", 10.0)
         for attempt in range(3):
@@ -742,7 +703,7 @@ class SimulationWorkerGroup:
 
     async def _finish_scored_environment(self, lease: SimulationAgentLease, evaluation: EvalResult) -> None:
         threshold = getattr(self.cfg, "stop_after_success_score", None)
-        if threshold is None or self.cfg.storage_type != "cloud" or evaluation.status != EvalStatus.SUCCEEDED.value:
+        if threshold is None or evaluation.status != EvalStatus.SUCCEEDED.value:
             await self.data_manager.mark_environment_finished(lease.agent_id)
             return
 
@@ -766,8 +727,6 @@ class SimulationWorkerGroup:
                 await asyncio.sleep(0.25 * attempt)
 
     def _reward_route(self, lease: SimulationAgentLease) -> dict[str, str]:
-        if self.cfg.storage_type != "cloud":
-            return {}
         internal = lease.env_params.get(SAFACTORY_INTERNAL_ENV_KEY, {})
         return {"sub_job_id": internal.get("sub_job_id") or self.cfg.job_id}
 
@@ -782,8 +741,6 @@ class SimulationWorkerGroup:
         reward_target: RewardTarget | None = None,
     ) -> None:
         """Commit a truncated session that has no score as TRUNCATED_NO_REWARD_SCORE."""
-        if self.reward_committer is None:
-            raise RuntimeError("reward committer is required for truncated sessions")
         reason = result.error_text or "agent rollout was truncated"
         if eval_reason:
             reason = f"{reason}; {eval_reason}"
@@ -821,9 +778,6 @@ class SimulationWorkerGroup:
         session: SessionContext,
         worker_id: int,
     ) -> SimulationStartRequest:
-        storage_config: Dict[str, Any] = {}
-        if self.cfg.storage_type == "sqlite":
-            storage_config["db_url"] = self.cfg.db_url
         public_env_params = materialize_dataset_env_params(
             strip_internal_env_params(lease.env_params)
         )
@@ -835,10 +789,8 @@ class SimulationWorkerGroup:
             gateway_base_url=self.cfg.gateway_base_url,
             model=self.cfg.llm_model,
             temperature=self.cfg.llm_temperature,
-            max_steps=self.cfg.max_steps,
             storage_type=self.cfg.storage_type,
             env_params=public_env_params,
-            storage_config=storage_config,
             agent_start_timeout_s=self.cfg.agent_start_timeout_s,
             record_mode="agent_runtime",
             agent_name=lease.agent_name,
