@@ -51,6 +51,10 @@ environments:
       harbor_bin_on_pythonpath: true
 
       # 与 start config 的 embedded_files target 一致。
+      # 使用 env_params.agent_source: image（镜像内置 opencode）时，模板的
+      # agents[0].env 必须写出 OPENCODE_DISABLE_AUTOUPDATE、
+      # OPENCODE_DISABLE_LSP_DOWNLOAD、OPENCODE_DISABLE_MODELS_FETCH 三个变量，
+      # 否则 Harbor 不会注入（见 README §5.1）；本模板已包含。
       harbor_template: /opt/safactory-harbor/templates/harbor_opencode_job.s3.sandbox.yaml
 
       reward_source: runner
