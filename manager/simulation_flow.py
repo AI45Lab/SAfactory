@@ -117,8 +117,6 @@ class SimulationFlow:
             upsert_batch_size=self.cfg.buffer_size,
             upsert_flush_interval=_UPSERT_FLUSH_INTERVAL_S,
             upsert_queue_size=max(100, self.cfg.buffer_size * 2),
-            confirm_cloud_delete_job_id=self.cfg.confirm_cloud_delete_job_id,
-            confirm_production=self.cfg.confirm_production,
         )
 
         yaml_config_list = []
