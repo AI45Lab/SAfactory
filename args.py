@@ -30,16 +30,10 @@ def parse_simulation_args(argv: Sequence[str] | None = None) -> argparse.Namespa
     parser.add_argument("--agent-config", type=str, default=None, help="Single agent YAML config")
     parser.add_argument("--agent-start-config", type=str, default=None, help="Agent container startup YAML config")
     parser.add_argument("--agent-root", type=str, default="env", help="Directory scanned for agent YAML configs")
-    parser.add_argument("--storage-type", type=str, default="sqlite", choices=["sqlite", "cloud"])
+    parser.add_argument("--storage-type", default="cloud", choices=["cloud"])
     parser.add_argument(
         "--sub-job-size", type=int, default=None,
         help="Sessions per Cloud sub job, in dataset order. Omit to keep a single job.",
-    )
-    parser.add_argument(
-        "--db-path",
-        type=str,
-        default=None,
-        help="SQLite storage DB URI. Cloud storage ignores this and uses wt-data-gateway defaults.",
     )
     parser.add_argument(
         "--rebuild-table",

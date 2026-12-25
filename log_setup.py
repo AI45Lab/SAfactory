@@ -15,8 +15,6 @@ DEFAULT_SUPPRESS_PREFIXES = (
     "httpx",
     "httpcore",
     "urllib3",
-    "aiosqlite",
-    "tortoise",
     "kubernetes",
     "brainpp",
 )
@@ -26,9 +24,6 @@ DEPENDENCY_WARNING_LOGGERS = (
     "urllib3",
     "core.llm",
     "core.llm.base",
-    "aiosqlite",
-    "tortoise",
-    "tortoise.db_client",
     "kubernetes",
     "kubernetes.client",
     "kubernetes.client.rest",
