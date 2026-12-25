@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from typing import Literal
 
 from gateway.config import GatewayConfig
 from gateway.llm_router import LLMRouteTarget
@@ -14,13 +12,6 @@ from gateway.models import GatewayRequestContext, GatewaySessionBinding
 class AdmissionRejected(Exception):
     reason: str
     status_code: int
-
-
-@dataclass(frozen=True)
-class AdmissionDecision:
-    action: Literal["forward", "stop"]
-    llm_step_index: int | None = None
-    stop_reason: str | None = None
 
 
 class AdmissionController:
@@ -40,7 +31,8 @@ class AdmissionController:
         ctx: GatewayRequestContext,
         binding: GatewaySessionBinding,
         target: LLMRouteTarget | None = None,
-    ) -> AdmissionDecision:
+    ) -> int:
+        """Reserve capacity and return the model's next step index in this session."""
         # LLMRouter owns route concurrency across both standard and session APIs.
         # Keep the optional target argument for existing callers.
         async with self._lock:
@@ -50,15 +42,6 @@ class AdmissionController:
             if self.draining:
                 self.rejected_total += 1
                 raise AdmissionRejected("gateway is draining", 503)
-
-            if self.cfg.max_steps >= 0 and binding.step_count_for(ctx.requested_model) >= self.cfg.max_steps:
-                binding.mark_model_truncated(
-                    ctx.requested_model,
-                    "max_steps_reached",
-                    datetime.now(timezone.utc),
-                )
-                self.accepted_total += 1
-                return AdmissionDecision(action="stop", stop_reason="max_steps_reached")
 
             if self._inflight_requests >= self.cfg.max_inflight_requests:
                 self.rejected_total += 1
@@ -81,8 +64,7 @@ class AdmissionController:
             self._per_session_inflight[ctx.session_id] = session_inflight + 1
             self._request_acquired.add(ctx.request_id)
             self.accepted_total += 1
-            llm_step_index = binding.increment_step_count(ctx.requested_model)
-            return AdmissionDecision(action="forward", llm_step_index=llm_step_index)
+            return binding.increment_step_count(ctx.requested_model)
 
     async def release(
         self,

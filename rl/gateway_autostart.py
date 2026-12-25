@@ -7,8 +7,7 @@ buffer_server owns that machine, so it starts the gateway here:
 
 - generate a gateway config from the RL env vars: one route (keyed by RL_MODEL)
   whose base_url points at the in-process llm_proxy, storage sharing the RL DB
-  (AIEVOBOX_DB_URL, so it matches launcher --db-path), and max_steps=-1 so the
-  gateway never injects synthetic stops that would truncate RL rollouts;
+  (AIEVOBOX_DB_URL, so it matches launcher --db-path).
 - launch `python -m gateway --config <generated>` and wait for /readyz.
 
 Disable with AIEVOBOX_GATEWAY_AUTOSTART=0 to use an external/manual gateway.
@@ -51,9 +50,6 @@ def build_gateway_config(*, aievobox_root: str) -> Dict[str, Any]:
         "listen_host": "0.0.0.0",
         "listen_port": port,
         "base_session_path": "/v1/sessions",
-        # -1: never enforce a per-session step budget / inject synthetic stops,
-        # so gateway does not truncate RL generations. llm_proxy owns rollout length.
-        "max_steps": -1,
         "storage_type": storage_type,
         # Must match launcher --db-path (= AIEVOBOX_DB_URL) or launcher /readyz fails.
         "storage_config": {"db_url": db_url},

@@ -197,24 +197,6 @@ class GatewayRequestLogger:
             }
         )
 
-    async def log_stop_request(
-        self,
-        ctx: GatewayRequestContext,
-        binding: GatewaySessionBinding,
-        request_body: dict[str, Any],
-        reason: str,
-    ) -> None:
-        await self._write(
-            {
-                "event": "gateway_stop_response",
-                **self._base_fields(ctx, binding, None),
-                "reason": reason,
-                "max_steps": self.cfg.max_steps,
-                "llm_step_count": binding.step_count_for(ctx.requested_model),
-                "request": self._safe_body(request_body),
-            }
-        )
-
     async def log_error(
         self,
         *,
@@ -275,14 +257,9 @@ class GatewayRequestLogger:
             "session_status": binding.status if binding else None,
             "session_request_count": binding.request_count if binding else None,
             "llm_step_index": ctx.llm_step_index,
-            "synthetic_stop": ctx.synthetic_stop,
             "llm_step_count": binding.step_count_for(ctx.requested_model) if binding else None,
             "session_llm_step_count": binding.llm_step_count if binding else None,
             "llm_step_count_by_model": dict(binding.llm_step_count_by_model) if binding else None,
-            "truncated": binding.is_model_truncated(ctx.requested_model) if binding else None,
-            "session_truncated": binding.truncated if binding else None,
-            "truncate_reason": binding.model_truncate_reason(ctx.requested_model) if binding else None,
-            "truncated_models": dict(binding.truncated_models) if binding else None,
         }
 
     def _safe_body(self, body: Any) -> Any:

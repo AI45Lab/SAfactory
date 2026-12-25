@@ -109,7 +109,6 @@ config = {
     "listen_host": "0.0.0.0",
     "listen_port": int(os.environ["PATCH_EVAL_GATEWAY_PORT"]),
     "base_session_path": "/v1/sessions",
-    "max_steps": -1,
     "storage_type": storage_type,
     "storage_config": (
         {"db_url": f"sqlite:///{db}"} if storage_type == "sqlite" else {}
@@ -214,6 +213,5 @@ fi
   "${launcher_storage_args[@]}" \
   --pool-size "${PATCH_EVAL_POOL_SIZE}" \
   --max-workers "${PATCH_EVAL_POOL_SIZE}" \
-  --max-steps 1 \
   --enable-evaluation \
   --no-circuit-breaker

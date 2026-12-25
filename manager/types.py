@@ -51,7 +51,6 @@ class SimulationRunConfig:
     gateway_base_url: str
     llm_model: str
     llm_temperature: float
-    max_steps: int
     agent_start_timeout_s: float
     docker_bin: str
     docker_pull_policy: str
@@ -137,7 +136,6 @@ class SimulationStartRequest:
     gateway_base_url: str
     model: str
     temperature: float
-    max_steps: int
     storage_type: str
     env_params: Dict[str, Any] = field(default_factory=dict)
     storage_config: Dict[str, Any] = field(default_factory=dict)

@@ -24,7 +24,6 @@ class GatewayConfig:
     listen_host: str = "0.0.0.0"
     listen_port: int = 8080
     base_session_path: str = "/v1/sessions"
-    max_steps: int = -1
     max_inflight_requests: int = 2048
     max_active_streams: int = 1024
     max_queue_size: int = 4096
@@ -74,8 +73,6 @@ class GatewayConfig:
 
         if not self.base_session_path.startswith("/"):
             raise ValueError("base_session_path must start with '/'")
-        if self.max_steps < -1:
-            raise ValueError("max_steps must be -1 or a non-negative integer")
         if self.storage_type not in {"sqlite", "cloud"}:
             raise ValueError("storage_type must be one of: sqlite, cloud")
         if self.telemetry_mode == "durable_async":
@@ -108,6 +105,8 @@ class GatewayConfig:
             self.route_probe_timeout_s, self.route_registration_timeout_s,
         )):
             raise ValueError("route probe and registration timeouts must be positive")
+
+
 def load_gateway_config(path: str | None = None) -> GatewayConfig:
     file_data = _load_file(path) if path else {}
     cfg = _dict_to_config(file_data)
@@ -160,9 +159,6 @@ def _dict_to_config(data: dict[str, Any]) -> GatewayConfig:
 
     if "base_session_path" in kwargs:
         kwargs["base_session_path"] = str(kwargs["base_session_path"]).rstrip("/")
-
-    if "max_steps" in kwargs:
-        kwargs["max_steps"] = int(kwargs["max_steps"])
 
     if "telemetry_write_timeout_s" in kwargs:
         kwargs["telemetry_write_timeout_s"] = float(kwargs["telemetry_write_timeout_s"])

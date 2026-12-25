@@ -1,0 +1,29 @@
+sandbox:
+  domain: deepenv.example.test
+  protocol: https
+  project_env: OPEN_SANDBOX_PROJECT
+  api_key_env: OPEN_SANDBOX_API_KEY
+  gateway_base_url: https://gateway.example.test/v1/sessions
+  network:
+    allow:
+      - gateway.example.test
+      - s3.example.test
+    deny: []
+  command_timeout_s: 1920
+  lifecycle_minutes: 120
+  cleanup_on_finish: true
+  result_artifact_root: /sandbox-data/results
+
+input_storage:
+  prepare_timeout_s: 900
+  max_concurrent_preparations: 4
+  s3_profiles:
+    harbor-demo:
+      endpoint_url: https://s3.example.test
+      bucket: harbor-demo-inputs
+      prefix: hello-file/v1
+      region_name: us-east-1
+      addressing_style: path
+      access_key_id_env: HARBOR_S3_ACCESS_KEY_ID
+      secret_access_key_env: HARBOR_S3_SECRET_ACCESS_KEY
+      url_ttl_s: 1800

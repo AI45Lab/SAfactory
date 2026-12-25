@@ -1,8 +1,6 @@
 listen_host: 0.0.0.0
 listen_port: 8000
 base_session_path: /v1/sessions
-# -1 means unlimited. 0 returns Stop immediately. N allows N real LLM requests per session.
-max_steps: -1
 
 storage_type: sqlite
 storage_config:

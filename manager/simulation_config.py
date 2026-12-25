@@ -498,7 +498,6 @@ def load_simulation_run_config(args: Any) -> SimulationRunConfig:
         gateway_base_url=str(args.gateway_base_url).rstrip("/"),
         llm_model=str(args.llm_model),
         llm_temperature=float(args.llm_temperature),
-        max_steps=int(args.max_steps),
         agent_start_timeout_s=float(args.agent_start_timeout_s),
         docker_bin=str(args.docker_bin or "docker"),
         docker_pull_policy=str(args.docker_pull_policy or "never").strip().lower(),

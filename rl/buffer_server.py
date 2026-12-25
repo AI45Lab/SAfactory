@@ -403,7 +403,6 @@ def start_aievobox_process(data: dict):
         if derived != agent_config and os.path.exists(derived):
             agent_start_config = derived
     mode = get_env("AIEVOBOX_MODE") or "docker"
-    max_steps = int(get_env("AIEVOBOX_MAX_STEPS") or 10)
     llm_model = get_env("RL_MODEL") or "default"
     llm_temperature = float(get_env("LLM_TEMPERATURE") or 1.0)
     pool_size = int(get_env("AIEVOBOX_POOL_SIZE") or 16)
@@ -419,7 +418,6 @@ def start_aievobox_process(data: dict):
         "--gateway-base-url", gateway_base_url,
         "--llm-model", llm_model,
         "--llm-temperature", str(llm_temperature),
-        "--max-steps", str(max_steps),
         "--pool-size", str(pool_size),
         "--job-id", job_session,
         "--no-rebuild-table",

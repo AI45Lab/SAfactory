@@ -309,7 +309,6 @@ class SimulationWorkerGroup:
                 request = self._build_start_request(lease, session, worker_id)
                 trace.mark(
                     "start_request_built",
-                    max_steps=request.max_steps,
                     storage_type=request.storage_type,
                     record_mode=request.record_mode,
                 )
@@ -795,7 +794,6 @@ class SimulationWorkerGroup:
             gateway_base_url=self.cfg.gateway_base_url,
             model=self.cfg.llm_model,
             temperature=self.cfg.llm_temperature,
-            max_steps=self.cfg.max_steps,
             storage_type=self.cfg.storage_type,
             env_params=public_env_params,
             storage_config=storage_config,

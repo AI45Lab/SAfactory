@@ -239,11 +239,8 @@ class GatewayStorage:
             "redaction_policy": record.redaction_policy,
             "payload_sampled": record.payload_sampled,
             "llm_step_index": record.llm_step_index,
-            "max_steps": record.max_steps,
             "is_truncated": record.is_truncated,
             "is_session_completed": record.is_session_completed,
-            "truncate_reason": record.truncate_reason if record.is_truncated else None,
-            "synthetic_stop": record.synthetic_stop,
             "created_at": record.created_at.isoformat(),
             "completed_at": record.completed_at.isoformat(),
         }

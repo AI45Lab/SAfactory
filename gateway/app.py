@@ -50,10 +50,9 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         log.info(
-            "Gateway startup begin: storage_type=%s telemetry_mode=%s max_steps=%s routes=%s",
+            "Gateway startup begin: storage_type=%s telemetry_mode=%s routes=%s",
             cfg.storage_type,
             cfg.telemetry_mode,
-            cfg.max_steps,
             sorted((cfg.llm_routes or {}).keys()),
         )
         app.state.gateway_ready = False
@@ -197,101 +196,23 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
                 binding.active_stream_count,
             )
             if binding.status != "active":
-                if binding.status == "closed" and binding.is_model_truncated(ctx.requested_model):
-                    ctx = replace(ctx, synthetic_stop=True)
-                    reason = binding.model_truncate_reason(ctx.requested_model) or "max_steps_reached"
-                    log.info(
-                        "Gateway synthetic stop for closed truncated session: request_id=%s reason=%s",
-                        ctx.request_id,
-                        reason,
-                    )
-                    with trace.span("synthetic_stop_response", reason=reason):
-                        response = await _return_synthetic_stop(
-                            ctx=ctx,
-                            binding=binding,
-                            payload=payload,
-                            reason=reason,
-                            cfg=request.app.state.gateway_config,
-                            request_logger=request_logger,
-                            telemetry=telemetry,
-                        )
-                    trace_status = "synthetic_stop"
-                    trace_extra = {"reason": reason, "status_code": 200}
-                    return response
                 raise SessionClosedError(f"session {ctx.session_id} is closed")
-            if binding.is_model_truncated(ctx.requested_model):
-                ctx = replace(ctx, synthetic_stop=True)
-                reason = binding.model_truncate_reason(ctx.requested_model) or "max_steps_reached"
-                log.info("Gateway synthetic stop: request_id=%s reason=%s", ctx.request_id, reason)
-                with trace.span("synthetic_stop_response", reason=reason):
-                    response = await _return_synthetic_stop(
-                        ctx=ctx,
-                        binding=binding,
-                        payload=payload,
-                        reason=reason,
-                        cfg=request.app.state.gateway_config,
-                        request_logger=request_logger,
-                        telemetry=telemetry,
-                    )
-                trace_status = "synthetic_stop"
-                trace_extra = {"reason": reason, "status_code": 200}
-                return response
+            if telemetry.should_reject_new_requests(ctx.session_id):
+                raise AdmissionRejected("telemetry queue is full", 503)
 
-            if cfg.max_steps < 0 or binding.step_count_for(ctx.requested_model) < cfg.max_steps:
-                if telemetry.should_reject_new_requests(ctx.session_id):
-                    raise AdmissionRejected("telemetry queue is full", 503)
-                with trace.span("route_acquire"):
-                    target = await router.acquire_target(
-                        requested_model=ctx.requested_model,
-                        is_stream=ctx.is_stream,
-                    )
-                log.debug(
-                    "Gateway target selected: request_id=%s route_model=%s base_url=%s max_concurrency=%d",
-                    ctx.request_id,
-                    target.route_model,
-                    target.base_url,
-                    target.max_concurrency,
+            with trace.span("route_acquire"):
+                target = await router.acquire_target(
+                    requested_model=ctx.requested_model,
+                    is_stream=ctx.is_stream,
                 )
-
             with trace.span("admission_acquire"):
-                decision = await admission.acquire_request(ctx, binding, target)
-            log.debug(
-                "Gateway admission decision: request_id=%s action=%s llm_step_index=%s reason=%s",
-                ctx.request_id,
-                decision.action,
-                decision.llm_step_index,
-                decision.stop_reason,
+                step_index = await admission.acquire_request(ctx, binding, target)
+            ctx = replace(ctx, llm_step_index=step_index)
+            trace.update_context(
+                llm_step_index=step_index,
+                route_model=target.route_model,
+                upstream_base_url=target.base_url,
             )
-            if decision.action == "stop":
-                ctx = replace(ctx, synthetic_stop=True)
-                log.info(
-                    "Gateway synthetic stop from admission: request_id=%s reason=%s",
-                    ctx.request_id,
-                    decision.stop_reason or "max_steps_reached",
-                )
-                reason = decision.stop_reason or "max_steps_reached"
-                with trace.span("synthetic_stop_response", reason=reason):
-                    response = await _return_synthetic_stop(
-                        ctx=ctx,
-                        binding=binding,
-                        payload=payload,
-                        reason=reason,
-                        cfg=request.app.state.gateway_config,
-                        request_logger=request_logger,
-                        telemetry=telemetry,
-                    )
-                trace_status = "synthetic_stop"
-                trace_extra = {"reason": reason, "status_code": 200}
-                return response
-            ctx = replace(ctx, llm_step_index=decision.llm_step_index)
-
-            if target is None:
-                with trace.span("route_acquire"):
-                    target = await router.acquire_target(
-                        requested_model=ctx.requested_model,
-                        is_stream=ctx.is_stream,
-                    )
-            trace.update_context(route_model=target.route_model, upstream_base_url=target.base_url)
             log.debug(
                 "Gateway route acquired: request_id=%s route_model=%s stream=%s",
                 ctx.request_id,
@@ -937,7 +858,6 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
                 "status": "ready",
                 "storage_type": cfg.storage_type,
                 "storage_config": _ready_storage_config(cfg),
-                "max_steps": cfg.max_steps,
             }
         )
 
@@ -954,8 +874,6 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
             f"gateway_inflight_requests {admission_snapshot['inflight_requests']}",
             "# TYPE gateway_active_streams gauge",
             f"gateway_active_streams {admission_snapshot['active_streams']}",
-            "# TYPE gateway_max_steps gauge",
-            f"gateway_max_steps {cfg.max_steps}",
             "# TYPE gateway_telemetry_queue_depth gauge",
             f"gateway_telemetry_queue_depth {telemetry.queue_depth()}",
             "# TYPE gateway_telemetry_dropped_total counter",
@@ -965,20 +883,6 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
                 lines.append(f'gateway_telemetry_dropped_total{{reason="{_metric_label(reason)}"}} {count}')
         else:
             lines.append('gateway_telemetry_dropped_total{reason="none"} 0')
-
-        lines.append("# TYPE gateway_session_truncated_total counter")
-        if telemetry_snapshot["session_truncated_total"]:
-            for reason, count in telemetry_snapshot["session_truncated_total"].items():
-                lines.append(f'gateway_session_truncated_total{{reason="{_metric_label(reason)}"}} {count}')
-        else:
-            lines.append('gateway_session_truncated_total{reason="none"} 0')
-
-        lines.append("# TYPE gateway_synthetic_stop_total counter")
-        if telemetry_snapshot["synthetic_stop_total"]:
-            for reason, count in telemetry_snapshot["synthetic_stop_total"].items():
-                lines.append(f'gateway_synthetic_stop_total{{reason="{_metric_label(reason)}"}} {count}')
-        else:
-            lines.append('gateway_synthetic_stop_total{reason="none"} 0')
 
         lines.extend(
             [
@@ -1138,130 +1042,6 @@ async def _open_stream(
             query_string=anthropic_query_string,
         )
     raise ValueError(f"unsupported endpoint {endpoint}")
-
-
-async def _return_synthetic_stop(
-    *,
-    ctx: GatewayRequestContext,
-    binding: GatewaySessionBinding,
-    payload: dict[str, Any],
-    reason: str,
-    cfg: GatewayConfig,
-    request_logger: GatewayRequestLogger,
-    telemetry: TelemetryRecorder,
-) -> Response:
-    binding.mark_model_stop_response_sent(ctx.requested_model)
-    await telemetry.record_synthetic_stop(ctx, binding, reason)
-    await request_logger.log_stop_request(ctx, binding, payload, reason)
-    return build_synthetic_stop_response(
-        endpoint=ctx.endpoint,
-        model=ctx.requested_model,
-        session_id=ctx.session_id,
-        reason=reason,
-        max_steps=cfg.max_steps,
-        llm_step_count=binding.step_count_for(ctx.requested_model),
-        is_stream=ctx.is_stream,
-    )
-
-
-def build_synthetic_stop_response(
-    *,
-    endpoint: str,
-    model: str,
-    session_id: str,
-    reason: str,
-    max_steps: int,
-    llm_step_count: int,
-    is_stream: bool = False,
-) -> Response:
-    message = (
-        f"SAFACTORY_STOP: {reason}. Session {session_id} model {model} has reached max_steps={max_steps} "
-        f"after {llm_step_count} real LLM request(s). "
-        "Stop the task and return final status."
-    )
-    created = int(time.time())
-
-    if endpoint == "chat/completions":
-        body = {
-            "id": "safactory-stop-session",
-            "object": "chat.completion",
-            "created": created,
-            "model": model,
-            "choices": [
-                {
-                    "index": 0,
-                    "message": {"role": "assistant", "content": message},
-                    "finish_reason": "stop",
-                }
-            ],
-            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-        }
-        if is_stream:
-            return StreamingResponse(
-                _chat_stop_events(body, message),
-                status_code=200,
-                media_type="text/event-stream",
-            )
-        return JSONResponse(body, status_code=200)
-
-    if endpoint == "responses":
-        body = {
-            "id": "safactory-stop-session",
-            "object": "response",
-            "created_at": created,
-            "status": "completed",
-            "model": model,
-            "output": [
-                {
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": message}],
-                }
-            ],
-            "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
-        }
-        if is_stream:
-            return StreamingResponse(
-                _responses_stop_events(body, message),
-                status_code=200,
-                media_type="text/event-stream",
-            )
-        return JSONResponse(body, status_code=200)
-
-    raise ValueError(f"unsupported endpoint {endpoint}")
-
-
-async def _chat_stop_events(body: dict[str, Any], message: str) -> AsyncIterator[bytes]:
-    chunk_base = {
-        "id": body["id"],
-        "object": "chat.completion.chunk",
-        "created": body["created"],
-        "model": body["model"],
-    }
-    yield _sse_data(
-        {
-            **chunk_base,
-            "choices": [{"index": 0, "delta": {"role": "assistant", "content": message}}],
-        }
-    )
-    yield _sse_data(
-        {
-            **chunk_base,
-            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-            "usage": body["usage"],
-        }
-    )
-    yield b"data: [DONE]\n\n"
-
-
-async def _responses_stop_events(body: dict[str, Any], message: str) -> AsyncIterator[bytes]:
-    yield _sse_data({"type": "response.output_text.delta", "delta": message})
-    yield _sse_data({"type": "response.completed", "response": body})
-    yield b"data: [DONE]\n\n"
-
-
-def _sse_data(payload: dict[str, Any]) -> bytes:
-    return f"data: {json.dumps(payload, ensure_ascii=False, default=str)}\n\n".encode("utf-8")
 
 
 def _upstream_latency_ms_from_exception(exc: Exception) -> float | None:

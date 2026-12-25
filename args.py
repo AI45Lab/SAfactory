@@ -221,7 +221,6 @@ def parse_simulation_args(argv: Sequence[str] | None = None) -> argparse.Namespa
         default=60.0,
         help="Timeout for optional per-container cleanup and healthcheck commands.",
     )
-    parser.add_argument("--max-steps", type=int, default=1000)
     parser.add_argument("--llm-model", type=str, default="default")
     parser.add_argument("--llm-temperature", type=float, default=0.3)
     parser.add_argument("--rl-group-size", type=int, default=0)
