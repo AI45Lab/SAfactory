@@ -90,6 +90,10 @@ class GatewayStorage:
             if not rows:
                 raise ValueError(f"Missing environment for job={job_id} session={binding.session_id}")
             row = rows[0]
+            if row.get("finished") and binding.status == "active":
+                binding.close("environment_finished", binding.last_seen_at)
+                binding.environment_checked = True
+                return
             params = _json_loads(row.get("env_params"))
             if not isinstance(params, dict):
                 params = {}
