@@ -201,7 +201,7 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
                     is_stream=ctx.is_stream,
                 )
             with trace.span("admission_acquire"):
-                step_index = await admission.acquire_request(ctx, binding, target)
+                step_index = await admission.acquire_request(ctx, binding)
             ctx = replace(ctx, llm_step_index=step_index)
             trace.update_context(
                 llm_step_index=step_index,
@@ -1043,8 +1043,10 @@ async def _stream_and_finalize(
     stream_response_body: dict[str, Any] = {}
     stream_metadata_buffer = b""
     stream_choice_states: dict[int, dict[str, Any]] = {}
-    stream_text_parts: list[str] = []
-    stream_total_bytes = 0
+    # Some upstreams (including the RL proxy) return JSON even for stream=true.
+    # Forward the original bytes and use the actual response format for telemetry.
+    is_json = opened.media_type.partition(";")[0].strip().lower() == "application/json"
+    stream_bytes = bytearray()
 
     try:
         log.info(
@@ -1057,9 +1059,8 @@ async def _stream_and_finalize(
         trace.mark("stream_proxy_start", status_code=opened.status_code)
         async for chunk in opened.response.content.iter_any():
             if chunk:
-                stream_total_bytes += len(chunk)
-                if ctx.endpoint != "messages":
-                    stream_text_parts.append(chunk.decode("utf-8", errors="replace"))
+                if is_json or ctx.endpoint != "messages":
+                    stream_bytes.extend(chunk)
                 if first_chunk_at is None:
                     first_chunk_at = time.perf_counter()
                     log.info(
@@ -1088,6 +1089,19 @@ async def _stream_and_finalize(
                     if quota_exhausted:
                         await router.disable_api_key(target)
             yield chunk
+        # Prefer parsed events if a provider mislabeled its SSE response.
+        if is_json and not (stream_response_body or stream_choice_states):
+            try:
+                body = json.loads(stream_bytes)
+            except ValueError:
+                body = None
+            if isinstance(body, dict):
+                stream_response_body = body
+            if not stream_response_body or stream_response_body.get("error"):
+                status_code = 502
+                error_text = "upstream returned an invalid JSON completion"
+        else:
+            is_json = False
     except asyncio.CancelledError:
         if _stream_completed(stream_response_body):
             log.info(
@@ -1142,18 +1156,18 @@ async def _stream_and_finalize(
                     upstream_stream_total_ms=upstream_stream_total_ms,
                     ttft_ms=ttft_ms,
                 )
-                stream_text = "".join(stream_text_parts)
-                telemetry_response_body = (
-                    _anthropic_stream_response_body_for_telemetry(stream_response_body)
-                    if ctx.endpoint == "messages"
-                    else _stream_response_body_for_telemetry(
+                if is_json:
+                    telemetry_response_body = stream_response_body
+                elif ctx.endpoint == "messages":
+                    telemetry_response_body = _anthropic_stream_response_body_for_telemetry(stream_response_body)
+                else:
+                    telemetry_response_body = _stream_response_body_for_telemetry(
                         summary=stream_response_body,
                         choice_states=stream_choice_states,
-                        stream_text=stream_text,
-                        stream_total_bytes=stream_total_bytes,
+                        stream_text=stream_bytes.decode("utf-8", errors="replace"),
+                        stream_total_bytes=output_bytes,
                         stream_truncated=False,
                     )
-                )
                 # Anthropic stays provider-native both on the wire and in the
                 # trajectory; only the SSE event framing is removed.
                 trajectory_response_text = (
@@ -1261,7 +1275,7 @@ async def _release_request_resources(
     async def release() -> None:
         if admission is not None:
             with trace.span("admission_release"):
-                await admission.release(ctx, binding, target)
+                await admission.release(ctx, binding)
         # Keep the route busy until session admission and request finalization end.
         if target is not None:
             with trace.span("route_release"):

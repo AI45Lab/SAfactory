@@ -12,8 +12,6 @@ import yaml
 class LLMRouteConfig:
     base_url: str
     api_key: str | list[str] | None = field(default=None, repr=False)
-    supports_stream: bool = True
-    max_concurrency: int | None = None
     anthropic_interleaved_thinking: bool = True
 
 
@@ -31,7 +29,6 @@ class GatewayConfig:
     upstream_connect_timeout_s: float = 10.0
     upstream_http_proxy: str | None = None
     upstream_no_proxy: list[str] | str | None = None
-    per_llm_route_max_concurrency: int = 256
     per_session_max_inflight: int = 8
     telemetry_mode: str = "strict"
     telemetry_loss_policy: str = "fail_closed"
@@ -78,8 +75,6 @@ class GatewayConfig:
             raise ValueError("telemetry_write_timeout_s must be positive")
         if int(self.telemetry_writer_count) <= 0:
             raise ValueError("telemetry_writer_count must be positive")
-        if self.per_llm_route_max_concurrency <= 0:
-            raise ValueError("per_llm_route_max_concurrency must be positive")
         if self.session_close_timeout_s <= 0:
             raise ValueError("session_close_timeout_s must be positive")
         if self.session_close_retry_after_s <= 0:
@@ -172,10 +167,6 @@ def _route_from_mapping(data: dict[str, Any]) -> LLMRouteConfig:
     return LLMRouteConfig(
         base_url=str(data["base_url"]).rstrip("/"),
         api_key=data.get("api_key"),
-        supports_stream=bool(data.get("supports_stream", True)),
-        max_concurrency=None
-        if data.get("max_concurrency") is None
-        else int(data["max_concurrency"]),
         anthropic_interleaved_thinking=anthropic_interleaved_thinking,
     )
 

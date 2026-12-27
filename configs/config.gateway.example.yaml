@@ -18,7 +18,6 @@ upstream_http_proxy: null
 upstream_no_proxy:
   - 127.0.0.1
   - localhost
-per_llm_route_max_concurrency: 256
 per_session_max_inflight: 64
 close_mode: soft_close
 # Close stays in memory as "closing" until telemetry is flushed or this deadline expires.
@@ -43,5 +42,3 @@ llm_routes:
   YOUR_ROUTE_KEY:
     base_url: http://YOUR_LLM_HOST/v1
     api_key: YOUR_API_KEY
-    supports_stream: true
-    max_concurrency: 256

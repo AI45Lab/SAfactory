@@ -7,7 +7,6 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from gateway.config import GatewayConfig, LLMRouteConfig
-from gateway.models import GatewayRequestContext, GatewaySessionBinding
 
 
 def _api_keys(api_key: str | list[str] | None) -> list[str | None]:
@@ -36,8 +35,6 @@ class LLMRouteTarget:
     route_model: str
     base_url: str
     api_key: str | None = field(repr=False)
-    supports_stream: bool = True
-    max_concurrency: int = 256
     anthropic_interleaved_thinking: bool = True
     route_id: str = ""
     lease_id: str = ""
@@ -63,7 +60,6 @@ class LLMRouteRuntimeState:
 
 class LLMRouter:
     def __init__(self, cfg: GatewayConfig):
-        self.cfg = cfg
         self._routes: dict[str, LLMRouteConfig] = dict(cfg.llm_routes or {})
         self._states: dict[str, LLMRouteRuntimeState] = {
             model: LLMRouteRuntimeState(route_model=model) for model in self._routes
@@ -73,27 +69,7 @@ class LLMRouter:
         self._pending: dict[str, str] = {}
         self._leases: dict[str, tuple[str, str, bool]] = {}
 
-    async def select_target(
-        self,
-        ctx: GatewayRequestContext,
-        binding: GatewaySessionBinding,
-    ) -> LLMRouteTarget:
-        return await self.select_standard_target(
-            requested_model=ctx.requested_model,
-            is_stream=ctx.is_stream,
-        )
-
-    async def select_standard_target(
-        self,
-        *,
-        requested_model: str,
-        is_stream: bool,
-    ) -> LLMRouteTarget:
-        # Read-only compatibility helper. Inference must use acquire_target().
-        async with self._lock:
-            return self._select_target(requested_model, is_stream)
-
-    def _select_target(self, requested_model: str, is_stream: bool) -> LLMRouteTarget:
+    def _select_target(self, requested_model: str) -> LLMRouteTarget:
         route = self._routes.get(requested_model)
         if route is None:
             raise ModelNotFoundError(f"model {requested_model!r} is not configured")
@@ -106,20 +82,10 @@ class LLMRouter:
         if not available_keys:
             raise LLMRouteUnavailableError(f"model route {requested_model!r} has no available API keys")
 
-        if is_stream and not route.supports_stream:
-            raise LLMRouteUnavailableError(f"model route {requested_model!r} does not support streaming")
-
-        max_concurrency = (
-            route.max_concurrency
-            if route.max_concurrency is not None
-            else self.cfg.per_llm_route_max_concurrency
-        )
         return LLMRouteTarget(
             route_model=requested_model,
             base_url=route.base_url,
             api_key=random.choice(available_keys),
-            supports_stream=route.supports_stream,
-            max_concurrency=max_concurrency,
             anthropic_interleaved_thinking=route.anthropic_interleaved_thinking,
             route_id=state.route_id,
             key_revision=state.key_revision,
@@ -160,10 +126,8 @@ class LLMRouter:
     async def acquire_target(self, *, requested_model: str, is_stream: bool) -> LLMRouteTarget:
         """Select and reserve in the same critical section used by deletion."""
         async with self._lock:
-            target = self._select_target(requested_model, is_stream)
+            target = self._select_target(requested_model)
             state = self._states[requested_model]
-            if state.inflight_requests >= target.max_concurrency:
-                raise LLMRouteUnavailableError("LLM route concurrency limit reached")
             lease_id = uuid.uuid4().hex
             self._leases[lease_id] = (requested_model, state.route_id, is_stream)
             state.inflight_requests += 1

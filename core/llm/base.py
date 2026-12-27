@@ -50,7 +50,6 @@ class LLMHTTPSettings:
     sock_read_timeout_s: float
     max_connections: int
     keepalive_connections: int
-    max_concurrency: int
     startup_jitter_s: float
     trust_env: bool = True
 
@@ -64,8 +63,7 @@ def resolve_llm_http_settings(
     """
     Resolve all LLM HTTP/runtime settings from one place.
 
-    Session-routed deployments default to a longer request timeout and a modest
-    concurrency cap to avoid hammering a single routed backend during startup.
+    Session-routed deployments default to a longer request timeout.
     """
     normalized_worker_count = max(1, int(worker_count))
     request_timeout_default = (
@@ -75,8 +73,6 @@ def resolve_llm_http_settings(
     connect_timeout_s = _env_float("AIEVOBOX_LLM_CONNECT_TIMEOUT_S", DEFAULT_CONNECT_TIMEOUT_S)
     sock_read_timeout_s = _env_float("AIEVOBOX_LLM_SOCK_READ_TIMEOUT_S", request_timeout_s)
     max_connections = _env_int("AIEVOBOX_LLM_MAX_CONNECTIONS", max(128, normalized_worker_count * 8))
-    max_concurrency_default = 64 if session_routed else 0
-    max_concurrency = max(0, _env_int("AIEVOBOX_LLM_MAX_CONCURRENCY", max_concurrency_default))
     startup_jitter_s = max(0.0, _env_float("AIEVOBOX_LLM_STARTUP_JITTER_S", DEFAULT_STARTUP_JITTER_S))
     return LLMHTTPSettings(
         request_timeout_s=float(request_timeout_s),
@@ -84,7 +80,6 @@ def resolve_llm_http_settings(
         sock_read_timeout_s=float(sock_read_timeout_s),
         max_connections=int(max_connections),
         keepalive_connections=max(64, normalized_worker_count * 4),
-        max_concurrency=int(max_concurrency),
         startup_jitter_s=float(startup_jitter_s),
         trust_env=bool(trust_env),
     )

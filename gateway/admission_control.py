@@ -4,11 +4,10 @@ import asyncio
 from dataclasses import dataclass
 
 from gateway.config import GatewayConfig
-from gateway.llm_router import LLMRouteTarget
 from gateway.models import GatewayRequestContext, GatewaySessionBinding
 
 
-@dataclass(frozen=True)
+@dataclass
 class AdmissionRejected(Exception):
     reason: str
     status_code: int
@@ -30,11 +29,8 @@ class AdmissionController:
         self,
         ctx: GatewayRequestContext,
         binding: GatewaySessionBinding,
-        target: LLMRouteTarget | None = None,
     ) -> int:
         """Reserve capacity and return the model's next step index in this session."""
-        # LLMRouter owns route concurrency across both standard and session APIs.
-        # Keep the optional target argument for existing callers.
         async with self._lock:
             if binding.status != "active":
                 self.rejected_total += 1
@@ -70,7 +66,6 @@ class AdmissionController:
         self,
         ctx: GatewayRequestContext | None,
         binding: GatewaySessionBinding | None,
-        target: LLMRouteTarget | None = None,
     ) -> None:
         if ctx is None:
             return
