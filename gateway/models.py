@@ -109,8 +109,6 @@ class GatewayTelemetryRecord:
     finish_reason: str | None
     client_cancelled: bool
     upstream_cancelled: bool
-    redaction_policy: str
-    payload_sampled: bool
     messages: list[dict[str, Any]]
     request: str
     request_method: str | None

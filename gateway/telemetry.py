@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import random
 import time
 import zlib
 from collections import defaultdict
@@ -11,21 +10,12 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any
 
-from core.perf_trace import PerfTrace
 from gateway.config import GatewayConfig
 from gateway.llm_router import LLMRouteTarget
 from gateway.models import GatewayRequestContext, GatewaySessionBinding, GatewayTelemetryRecord
 from gateway.storage import GatewayStorage
 
 log = logging.getLogger("gateway.telemetry")
-
-SENSITIVE_KEY_PARTS = (
-    "authorization",
-    "api_key",
-    "token",
-    "password",
-    "secret",
-)
 
 
 @dataclass(frozen=True)
@@ -87,12 +77,11 @@ class TelemetryRecorder:
         if self._async_writes or self.cfg.telemetry_mode != "strict":
             self._start_writers()
         log.info(
-            "Gateway telemetry recorder started: mode=%s async_writes=%s writers=%d loss_policy=%s "
+            "Gateway telemetry recorder started: mode=%s async_writes=%s writers=%d "
             "queue_max_size=%d batch_size=%d flush_interval_ms=%d",
             self.cfg.telemetry_mode,
             self._async_writes,
             len(self._writer_tasks),
-            self.cfg.telemetry_loss_policy,
             self.cfg.max_queue_size,
             self.cfg.telemetry_batch_size,
             self.cfg.telemetry_flush_interval_ms,
@@ -110,10 +99,9 @@ class TelemetryRecorder:
         self._running = False
         if self._writer_tasks:
             try:
-                drain_timeout_s = max(30.0, float(self.cfg.telemetry_write_timeout_s) * 2)
                 await asyncio.wait_for(
                     asyncio.gather(*(queue.join() for queue in self._queues)),
-                    timeout=drain_timeout_s,
+                    timeout=max(30.0, float(self.cfg.drain_timeout_s)),
                 )
             except asyncio.TimeoutError:
                 log.error("Gateway telemetry drain timed out: queued=%d", self.queue_depth())
@@ -320,11 +308,7 @@ class TelemetryRecorder:
 
     def should_reject_new_requests(self, session_id: str | None = None) -> bool:
         queues = [self._queue_for_session(session_id)] if session_id else self._queues
-        return (
-            (self._async_writes or self.cfg.telemetry_mode != "strict")
-            and self.cfg.telemetry_loss_policy == "fail_closed"
-            and any(queue.full() for queue in queues)
-        )
+        return any(queue.full() for queue in queues)
 
     async def metrics_snapshot(self) -> dict[str, Any]:
         async with self._lock:
@@ -384,7 +368,7 @@ class TelemetryRecorder:
                 record.requested_model,
             )
             try:
-                await self._write_record(binding, record)
+                await self.storage.record_inference_step(binding, record)
             except Exception:
                 await self._drop("write_failed", (binding, record))
                 raise
@@ -406,36 +390,15 @@ class TelemetryRecorder:
             if key not in self._pending_sessions:
                 self._pending_sessions[key] = _SessionPending()
             self._pending_sessions[key].count += 1
-        if self._async_writes and self.cfg.telemetry_mode == "strict":
-            try:
-                await queue.put(item)
-            except asyncio.CancelledError:
-                await self._drop("enqueue_cancelled", item)
-                raise
-            log.info(
-                "Gateway telemetry submitted: event_type=%s request_id=%s session_id=%s seq_id=%s queued=%d",
-                record.event_type,
-                record.request_id,
-                record.session_id,
-                record.seq_id,
-                self.queue_depth(),
-            )
-            return
-
-        policy = self.cfg.telemetry_loss_policy
-        evicted = None
-        if queue.full():
-            if policy != "drop_oldest":
-                await self._drop("fail_closed_queue_full" if policy == "fail_closed" else "drop_newest", item)
-                return
-            evicted = queue.get_nowait()
-            queue.task_done()
-
-        queue.put_nowait(item)
-        if evicted is not None:
-            await self._drop("drop_oldest", evicted)
+        # Admission rejects new requests on a full shard. If it filled during
+        # inference, wait for space so the admitted step stays in the trajectory.
+        try:
+            await queue.put(item)
+        except asyncio.CancelledError:
+            await self._drop("enqueue_cancelled", item)
+            raise
         log.info(
-            "Gateway telemetry queued: event_type=%s request_id=%s session_id=%s seq_id=%s queued=%d",
+            "Gateway telemetry submitted: event_type=%s request_id=%s session_id=%s seq_id=%s queued=%d",
             record.event_type,
             record.request_id,
             record.session_id,
@@ -501,13 +464,10 @@ class TelemetryRecorder:
             self.queue_depth(),
         )
         if self._async_writes:
-            # A timeout around asyncio.to_thread cannot stop the underlying SDK call.
-            # Fixed writers bound concurrency, so let each cloud batch finish instead
-            # of leaking timed-out writes into the default executor.
             await self.storage.record_telemetry_batch(batch)
         else:
             for binding, record in batch:
-                await self._write_record(binding, record)
+                await self.storage.record_inference_step(binding, record)
         log.info(
             "Gateway telemetry batch write complete: writer=%d records=%d elapsed_ms=%.2f",
             writer_index,
@@ -515,50 +475,10 @@ class TelemetryRecorder:
             (time.perf_counter() - started) * 1000,
         )
 
-    async def _write_record(
-        self,
-        binding: GatewaySessionBinding,
-        record: GatewayTelemetryRecord,
-    ) -> None:
-        async def _write() -> None:
-            await self.storage.record_inference_step(binding, record)
-
-        timeout_s = max(0.001, float(self.cfg.telemetry_write_timeout_s))
-        trace = PerfTrace(
-            "gateway.telemetry.write_record",
-            logger=log,
-            context={
-                "operation": "db_write",
-                "event_type": record.event_type,
-                "request_id": record.request_id,
-                "session_id": record.session_id,
-                "seq_id": record.seq_id,
-                "model": record.requested_model,
-                "telemetry_mode": self.cfg.telemetry_mode,
-            },
-        )
-        try:
-            with trace.span("storage_write_record", timeout_s=timeout_s):
-                await asyncio.wait_for(_write(), timeout=timeout_s)
-            trace.emit_summary(status="success")
-        except asyncio.TimeoutError:
-            trace.emit_summary(status="timeout", timeout_s=timeout_s)
-            log.error(
-                "Gateway telemetry write timed out: event_type=%s request_id=%s session_id=%s timeout_s=%.1f",
-                record.event_type,
-                record.request_id,
-                record.session_id,
-                timeout_s,
-            )
-            raise
-        except Exception as exc:
-            trace.emit_summary(status="failed", error_type=type(exc).__name__, error=str(exc))
-            raise
-
     async def _drop(self, reason: str, item: TelemetryQueueItem) -> None:
         if isinstance(item, _SessionFlushBarrier):
             if not item.future.done():
-                item.future.set_exception(RuntimeError("Gateway telemetry flush barrier evicted"))
+                item.future.set_exception(RuntimeError("Gateway telemetry writer stopped"))
             return
         binding, record = item
         async with self._lock:
@@ -586,13 +506,20 @@ class TelemetryRecorder:
         response_text: str | None = None,
     ) -> GatewayTelemetryRecord:
         completed_at = datetime.now(timezone.utc)
-        payload_sampled = self._should_capture_payload(status_code >= 400)
-        safe_request_body = _redact(request_body) if self.cfg.redact_sensitive_fields else request_body
+        request = json.dumps(request_body, ensure_ascii=False, default=str)
+        response = response_text
+        if response is None and response_body is not None:
+            response = json.dumps(response_body, ensure_ascii=False, default=str)
         usage = response_body.get("usage", {}) if response_body else {}
 
         ttft_ms = stream_stats.ttft_ms if stream_stats else None
         output_chunk_count = stream_stats.output_chunk_count if stream_stats else None
         output_bytes = stream_stats.output_bytes if stream_stats else None
+        response_bytes = output_bytes
+        if response_bytes is None and response is not None:
+            response_bytes = len(response.encode("utf-8"))
+        if response_text is None and not response_body and error_text:
+            response = error_text
         client_cancelled = stream_stats.client_cancelled if stream_stats else False
         upstream_cancelled = stream_stats.upstream_cancelled if stream_stats else False
 
@@ -609,8 +536,8 @@ class TelemetryRecorder:
             error_text=error_text,
             is_stream=ctx.is_stream,
             retry_count=target.retry_count if target else 0,
-            request_bytes=_json_size(request_body),
-            response_bytes=output_bytes if output_bytes is not None else _json_size(response_body),
+            request_bytes=len(request.encode("utf-8")),
+            response_bytes=response_bytes,
             prompt_tokens=_usage_int(usage, "prompt_tokens", "input_tokens"),
             completion_tokens=_usage_int(usage, "completion_tokens", "output_tokens"),
             total_tokens=_usage_int(usage, "total_tokens"),
@@ -623,10 +550,8 @@ class TelemetryRecorder:
             finish_reason=_finish_reason(response_body),
             client_cancelled=client_cancelled,
             upstream_cancelled=upstream_cancelled,
-            redaction_policy="sensitive_keys" if self.cfg.redact_sensitive_fields else "none",
-            payload_sampled=payload_sampled,
-            messages=_messages_for_record(ctx.endpoint, safe_request_body) if payload_sampled else [],
-            request=_request_for_record(request_body, payload_sampled),
+            messages=_messages_for_record(ctx.endpoint, request_body),
+            request=request,
             request_method="POST" if target else None,
             request_url=(
                 f"{target.base_url.rstrip('/')}/{ctx.endpoint}"
@@ -637,27 +562,12 @@ class TelemetryRecorder:
                 request_headers,
                 is_stream=ctx.is_stream,
             ),
-            response=_response_for_record(
-                response_body,
-                error_text,
-                payload_sampled,
-                response_text=response_text,
-            ),
+            response=response or "",
             created_at=ctx.created_at,
             completed_at=completed_at,
             llm_step_index=ctx.llm_step_index,
             job_id=ctx.job_id,
         )
-
-    def _should_capture_payload(self, failed: bool) -> bool:
-        policy = self.cfg.payload_capture_policy
-        if policy == "full":
-            return True
-        if policy == "failed_only":
-            return failed
-        if policy == "sampled":
-            return random.random() < self.cfg.payload_sample_rate
-        return False
 
 
 def _status_error_type(status_code: int) -> str:
@@ -700,12 +610,6 @@ def _finish_reason(body: dict[str, Any] | None) -> str | None:
     return None
 
 
-def _json_size(body: dict[str, Any] | None) -> int | None:
-    if body is None:
-        return None
-    return len(json.dumps(body, ensure_ascii=False, default=str).encode("utf-8"))
-
-
 def _messages_for_record(endpoint: str, body: dict[str, Any]) -> list[dict[str, Any]]:
     if endpoint == "chat/completions":
         messages = body.get("messages")
@@ -725,12 +629,6 @@ def _messages_for_record(endpoint: str, body: dict[str, Any]) -> list[dict[str, 
     return [{"role": "user", "content": json.dumps(body, ensure_ascii=False, default=str)}]
 
 
-def _request_for_record(body: dict[str, Any], payload_sampled: bool) -> str:
-    if not payload_sampled:
-        return ""
-    return json.dumps(body, ensure_ascii=False, default=str)
-
-
 def _request_headers_for_record(
     headers: dict[str, str] | None,
     *,
@@ -745,55 +643,8 @@ def _request_headers_for_record(
                 "Accept-Encoding": "identity",
             }
         )
+    # These credentials come from the gateway route, outside the inference payload.
     return {
-        str(key): (
-            "[REDACTED]"
-            if any(
-                part in str(key).lower().replace("-", "_")
-                for part in SENSITIVE_KEY_PARTS
-            )
-            else str(value)
-        )
+        key: "[REDACTED]" if key.lower() in {"authorization", "x-api-key"} else value
         for key, value in captured.items()
     }
-
-
-def _response_for_record(
-    body: dict[str, Any] | None,
-    error_text: str | None,
-    payload_sampled: bool,
-    *,
-    response_text: str | None = None,
-) -> str:
-    if response_text is not None and payload_sampled:
-        return response_text
-    if body and payload_sampled:
-        return json.dumps(body, ensure_ascii=False, default=str)
-    if error_text:
-        return error_text
-    if not body:
-        return ""
-    summary = {
-        "id": body.get("id"),
-        "object": body.get("object"),
-        "status": body.get("status"),
-        "finish_reason": _finish_reason(body),
-    }
-    usage = body.get("usage")
-    if isinstance(usage, dict):
-        summary["usage"] = usage
-    return json.dumps({k: v for k, v in summary.items() if v is not None}, ensure_ascii=False)
-
-
-def _redact(value: Any) -> Any:
-    if isinstance(value, dict):
-        redacted = {}
-        for key, item in value.items():
-            if any(part in str(key).lower() for part in SENSITIVE_KEY_PARTS):
-                redacted[key] = "[REDACTED]"
-            else:
-                redacted[key] = _redact(item)
-        return redacted
-    if isinstance(value, list):
-        return [_redact(item) for item in value]
-    return value

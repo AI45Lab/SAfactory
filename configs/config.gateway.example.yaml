@@ -27,11 +27,8 @@ upstream_request_timeout_s: 3600.0
 upstream_connect_timeout_s: 10.0
 
 telemetry:
+  # Capture full session payloads. A full queue rejects new requests with HTTP 503.
   mode: strict
-  loss_policy: fail_closed
-  capture_payload: full
-  payload_sample_rate: 1.0
-  redact_sensitive_fields: true
   batch_size: 200
   flush_interval_ms: 10000
   # Cloud telemetry is accepted into bounded, session-sharded queues and written in batches.

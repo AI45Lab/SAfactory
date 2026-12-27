@@ -31,11 +31,6 @@ class GatewayConfig:
     upstream_no_proxy: list[str] | str | None = None
     per_session_max_inflight: int = 8
     telemetry_mode: str = "strict"
-    telemetry_loss_policy: str = "fail_closed"
-    telemetry_write_timeout_s: float = 10.0
-    payload_capture_policy: str = "full"
-    payload_sample_rate: float = 1.0
-    redact_sensitive_fields: bool = True
     telemetry_batch_size: int = 200
     telemetry_flush_interval_ms: int = 100
     telemetry_writer_count: int = 4
@@ -67,12 +62,6 @@ class GatewayConfig:
             )
         if self.telemetry_mode not in {"best_effort", "strict"}:
             raise ValueError("telemetry_mode must be one of: best_effort, strict")
-        if self.telemetry_loss_policy not in {"drop_newest", "drop_oldest", "fail_closed"}:
-            raise ValueError(
-                "telemetry_loss_policy must be one of: drop_newest, drop_oldest, fail_closed"
-            )
-        if float(self.telemetry_write_timeout_s) <= 0.0:
-            raise ValueError("telemetry_write_timeout_s must be positive")
         if int(self.telemetry_writer_count) <= 0:
             raise ValueError("telemetry_writer_count must be positive")
         if self.session_close_timeout_s <= 0:
@@ -109,20 +98,12 @@ def _dict_to_config(data: dict[str, Any]) -> GatewayConfig:
         normalized.setdefault("telemetry_flush_interval_ms", telemetry.get("flush_interval_ms"))
         normalized.setdefault("telemetry_writer_count", telemetry.get("writer_count"))
         normalized.setdefault("telemetry_async_cloud_writes", telemetry.get("async_cloud_writes"))
-        normalized.setdefault("telemetry_loss_policy", telemetry.get("loss_policy"))
-        normalized.setdefault("telemetry_write_timeout_s", telemetry.get("write_timeout_s"))
-        normalized.setdefault("payload_capture_policy", telemetry.get("capture_payload"))
-        normalized.setdefault("payload_sample_rate", telemetry.get("payload_sample_rate"))
-        normalized.setdefault("redact_sensitive_fields", telemetry.get("redact_sensitive_fields"))
 
     known = {field.name for field in fields(GatewayConfig)}
     kwargs = {key: value for key, value in normalized.items() if key in known and value is not None}
 
     if "base_session_path" in kwargs:
         kwargs["base_session_path"] = str(kwargs["base_session_path"]).rstrip("/")
-
-    if "telemetry_write_timeout_s" in kwargs:
-        kwargs["telemetry_write_timeout_s"] = float(kwargs["telemetry_write_timeout_s"])
 
     if "llm_routes" in kwargs:
         kwargs["llm_routes"] = _routes_from_mapping(kwargs["llm_routes"])
