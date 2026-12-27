@@ -47,8 +47,9 @@ class TelemetryRecorder:
         self.cfg = cfg
         self.storage = storage
         self._async_writes = bool(cfg.telemetry_async_cloud_writes)
-        writer_count = int(cfg.telemetry_writer_count) if self._async_writes else 1
-        queue_capacity = max(writer_count, int(cfg.max_queue_size))
+        queue_capacity = int(cfg.telemetry_max_queue_size)
+        # An asyncio queue with zero slots would be unbounded.
+        writer_count = min(int(cfg.telemetry_writer_count), queue_capacity) if self._async_writes else 1
         base_capacity, extra = divmod(queue_capacity, writer_count)
         self._queues: list[asyncio.Queue[TelemetryQueueItem]] = [
             asyncio.Queue(maxsize=base_capacity + (1 if index < extra else 0))
@@ -78,11 +79,11 @@ class TelemetryRecorder:
             self._start_writers()
         log.info(
             "Gateway telemetry recorder started: mode=%s async_writes=%s writers=%d "
-            "queue_max_size=%d batch_size=%d flush_interval_ms=%d",
+            "max_queue_size=%d batch_size=%d flush_interval_ms=%d",
             self.cfg.telemetry_mode,
             self._async_writes,
             len(self._writer_tasks),
-            self.cfg.max_queue_size,
+            self.cfg.telemetry_max_queue_size,
             self.cfg.telemetry_batch_size,
             self.cfg.telemetry_flush_interval_ms,
         )

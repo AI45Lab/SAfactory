@@ -5,13 +5,13 @@ import ipaddress
 import json
 import logging
 import math
-import os
 import time
 from dataclasses import dataclass
 from datetime import timezone
 from email.utils import format_datetime, parsedate_to_datetime
 from typing import Any
 from urllib.parse import quote, quote_plus, urlparse
+from urllib.request import getproxies_environment
 
 import aiohttp
 
@@ -127,38 +127,25 @@ class RouteProbeError(Exception):
 class InferenceForwarder:
     def __init__(self, cfg: GatewayConfig):
         self.cfg = cfg
-        self._http_proxy = cfg.upstream_http_proxy.strip() if cfg.upstream_http_proxy else None
-        raw_no_proxy = cfg.upstream_no_proxy or ()
-        if isinstance(raw_no_proxy, str):
-            raw_no_proxy = raw_no_proxy.split(",")
-        env_no_proxy = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+        self._proxies = getproxies_environment()
         self._no_proxy = [
-            str(item).strip().lower()
-            for item in [*raw_no_proxy, *env_no_proxy.split(",")]
-            if str(item).strip()
+            item.strip().lower() for item in self._proxies.get("no", "").split(",") if item.strip()
         ]
 
         timeout = aiohttp.ClientTimeout(
             total=cfg.upstream_request_timeout_s,
             connect=cfg.upstream_connect_timeout_s,
         )
-        connector = aiohttp.TCPConnector(
-            limit=cfg.upstream_max_connections,
-            limit_per_host=0,
-            enable_cleanup_closed=True,
-        )
         self._client = aiohttp.ClientSession(
-            timeout=timeout, connector=connector, cookie_jar=aiohttp.DummyCookieJar(),
+            timeout=timeout,
+            connector=aiohttp.TCPConnector(limit=cfg.upstream_max_connections, enable_cleanup_closed=True),
+            cookie_jar=aiohttp.DummyCookieJar(),
         )
         log.info(
-            "Gateway forwarder initialized: request_timeout_s=%.2f connect_timeout_s=%.2f "
-            "max_connections=%d keepalive_connections=%d proxy_configured=%s no_proxy_count=%d",
+            "Gateway forwarder initialized: max_connections=%d request_timeout_s=%.2f connect_timeout_s=%.2f",
+            cfg.upstream_max_connections,
             cfg.upstream_request_timeout_s,
             cfg.upstream_connect_timeout_s,
-            cfg.upstream_max_connections,
-            cfg.upstream_keepalive_connections,
-            bool(self._http_proxy),
-            len(self._no_proxy),
         )
 
     async def probe(
@@ -338,11 +325,10 @@ class InferenceForwarder:
         started = time.perf_counter()
         url = self._url(target, endpoint, query_string=query_string)
         log.debug(
-            "Gateway forwarder json POST begin: route_model=%s endpoint=%s url=%s proxy=%s",
+            "Gateway forwarder json POST begin: route_model=%s endpoint=%s url=%s",
             target.route_model,
             endpoint,
             url,
-            bool(self._proxy_for(url)),
         )
         try:
             async with self._client.post(
@@ -417,11 +403,10 @@ class InferenceForwarder:
         started = time.perf_counter()
         url = self._url(target, endpoint, query_string=query_string)
         log.debug(
-            "Gateway forwarder stream POST begin: route_model=%s endpoint=%s url=%s proxy=%s",
+            "Gateway forwarder stream POST begin: route_model=%s endpoint=%s url=%s",
             target.route_model,
             endpoint,
             url,
-            bool(self._proxy_for(url)),
         )
         stream_headers = {
             **headers,
@@ -592,29 +577,12 @@ class InferenceForwarder:
         log.info("Gateway forwarder close complete")
 
     def _proxy_for(self, url: str) -> str | None:
+        # Keep ALL_PROXY and CIDR exclusions used by cluster deployments.
         parsed = urlparse(url)
-        proxy = self._http_proxy
-        if proxy is None:
-            if parsed.scheme == "https":
-                proxy = (
-                    os.environ.get("HTTPS_PROXY")
-                    or os.environ.get("https_proxy")
-                    or os.environ.get("HTTP_PROXY")
-                    or os.environ.get("http_proxy")
-                    or os.environ.get("ALL_PROXY")
-                    or os.environ.get("all_proxy")
-                )
-            else:
-                proxy = (
-                    os.environ.get("HTTP_PROXY")
-                    or os.environ.get("http_proxy")
-                    or os.environ.get("ALL_PROXY")
-                    or os.environ.get("all_proxy")
-                )
-        if not proxy:
+        proxy = self._proxies.get(parsed.scheme) or self._proxies.get("http") or self._proxies.get("all")
+        host = parsed.hostname
+        if not proxy or host in {"localhost", "127.0.0.1", "::1"}:
             return None
-
-        host = (parsed.hostname or "").lower()
         if not host:
             return proxy
 

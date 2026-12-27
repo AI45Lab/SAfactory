@@ -256,10 +256,7 @@ def install_model_route_api(app: FastAPI, cfg: GatewayConfig) -> None:
         return Response(status_code=204)
 
     # Only model names are public, just as with the existing metrics endpoint.
-    session_root = cfg.base_session_path.rstrip("/")
-    api_root = (session_root[:-len("/sessions")] or "/v1") if session_root.endswith("/sessions") else "/v1"
-
-    @app.get(f"{api_root}/models")
+    @app.get("/v1/models")
     async def list_models() -> dict[str, Any]:
         return {"object": "list", "data": [
             {"id": model, "object": "model"} for model in app.state.gateway_router.list_models()

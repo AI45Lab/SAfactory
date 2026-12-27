@@ -33,6 +33,9 @@ from gateway.telemetry import StreamTelemetryStats, TelemetryRecorder
 
 log = logging.getLogger("gateway.app")
 
+_SESSION_CLOSE_TIMEOUT_S = 90.0
+_SESSION_CLOSE_RETRY_AFTER_S = 10
+
 
 def _without_beta_query(query: str) -> str | None:
     filtered = [
@@ -61,7 +64,7 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
         app.state.gateway_storage = storage or await GatewayStorage.from_config(cfg)
         log.info("Gateway storage init complete")
         app.state.gateway_router = LLMRouter(cfg)
-        app.state.gateway_admission = AdmissionController(cfg)
+        app.state.gateway_admission = AdmissionController()
         app.state.gateway_forwarder = InferenceForwarder(cfg)
         app.state.gateway_resolver = SessionResolver(cfg)
         app.state.gateway_telemetry = TelemetryRecorder(cfg, app.state.gateway_storage)
@@ -86,7 +89,7 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
             )
             await _shutdown_session_close_tasks(
                 app.state.gateway_session_close_tasks,
-                cfg.session_close_timeout_s,
+                _SESSION_CLOSE_TIMEOUT_S,
             )
             log.info("Gateway drain complete; stopping telemetry and clients")
             await app.state.gateway_telemetry.stop()
@@ -99,10 +102,7 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
         version="0.2.0",
         lifespan=lifespan,
     )
-    configured_root = cfg.base_session_path.rstrip("/")
-    standard_openai_root = _standard_openai_root(configured_root)
-    job_api_root = configured_root.removesuffix("/sessions") or "/v1"
-    session_root = f"{job_api_root}/jobs/{{job_id:path}}/sessions"
+    session_root = "/v1/jobs/{job_id:path}/sessions"
     install_model_route_api(app, cfg)
 
     async def handle_inference_request(
@@ -644,7 +644,6 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
                     binding=binding,
                     resolver=resolver,
                     telemetry=telemetry,
-                    cfg=cfg,
                 ),
                 name=f"gateway-session-close-{session_id}",
             )
@@ -673,7 +672,7 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
                     "status": "closing",
                     "completion_mode": binding.close_completion_mode or completion_mode,
                 },
-                headers={"Retry-After": str(cfg.session_close_retry_after_s)},
+                headers={"Retry-After": str(_SESSION_CLOSE_RETRY_AFTER_S)},
             )
         return JSONResponse(
             {
@@ -775,12 +774,12 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
         methods=["POST"],
     )
     app.add_api_route(
-        f"{standard_openai_root}/chat/completions",
+        "/v1/chat/completions",
         handle_standard_chat_completions,
         methods=["POST"],
     )
     app.add_api_route(
-        f"{standard_openai_root}/responses",
+        "/v1/responses",
         handle_standard_responses,
         methods=["POST"],
     )
@@ -1455,13 +1454,6 @@ async def _standard_stream_and_finalize(
         )
 
 
-def _standard_openai_root(session_root: str) -> str:
-    if session_root.endswith("/sessions"):
-        parent = session_root[: -len("/sessions")]
-        return parent or "/v1"
-    return "/v1"
-
-
 async def _wait_for_drain(app: FastAPI, drain_timeout_s: int) -> None:
     admission: AdmissionController = app.state.gateway_admission
     router: LLMRouter = app.state.gateway_router
@@ -1515,34 +1507,31 @@ async def _finalize_session_close(
     binding: GatewaySessionBinding,
     resolver: SessionResolver,
     telemetry: TelemetryRecorder,
-    cfg: GatewayConfig,
 ) -> None:
     drained = False
     telemetry_status = "timeout"
-    timeout_s = max(0.001, float(cfg.session_close_timeout_s))
     cloud_seal = binding.close_completion_mode == "seal"
-    deadline_s = timeout_s * 2 if cloud_seal else timeout_s
+    deadline_s = _SESSION_CLOSE_TIMEOUT_S * (2 if cloud_seal else 1)
 
-    async def finalize() -> bool:
-        session_drained = True
-        if cfg.close_mode == "soft_close" or cloud_seal:
-            session_drained = await _wait_for_session_drain(binding, deadline_s)
+    async def finalize() -> None:
+        # An active request can still enqueue its step. Drain before checking the writer.
+        await _wait_for_session_drain(binding)
         await telemetry.wait_for_session_flush(binding)
-        if cloud_seal and session_drained and binding.llm_step_count > binding.request_count:
+        if cloud_seal and binding.llm_step_count > binding.request_count:
             # A forward can be cancelled before it submits its trajectory to telemetry.
             raise RuntimeError(f"Missing Gateway trajectory for session {binding.session_id}")
-        return session_drained
 
     # The first window only emits a warning. Keep one close task and one final result.
     warning = None
     if cloud_seal:
         warning = asyncio.get_running_loop().call_later(
-            timeout_s, log.warning, "Gateway seal still pending after %.1fs: session_id=%s",
-            timeout_s, binding.session_id,
+            _SESSION_CLOSE_TIMEOUT_S, log.warning, "Gateway seal still pending after %.1fs: session_id=%s",
+            _SESSION_CLOSE_TIMEOUT_S, binding.session_id,
         )
     try:
-        drained = await asyncio.wait_for(finalize(), timeout=deadline_s)
-        telemetry_status = "flushed" if drained else "timeout"
+        await asyncio.wait_for(finalize(), timeout=deadline_s)
+        drained = True
+        telemetry_status = "flushed"
     except asyncio.TimeoutError:
         log.warning(
             "Gateway session close timed out: session_id=%s timeout_s=%.1f",
@@ -1579,18 +1568,9 @@ async def _shutdown_session_close_tasks(
     tasks_by_session.clear()
 
 
-async def _wait_for_session_drain(binding: GatewaySessionBinding, drain_timeout_s: float) -> bool:
-    deadline = time.monotonic() + max(0, drain_timeout_s)
+async def _wait_for_session_drain(binding: GatewaySessionBinding) -> None:
     next_log_at = 0.0
     while binding.active_request_count > 0 or binding.active_stream_count > 0:
-        if time.monotonic() >= deadline:
-            log.warning(
-                "Gateway session close drain timed out: session_id=%s active_requests=%d active_streams=%d",
-                binding.session_id,
-                binding.active_request_count,
-                binding.active_stream_count,
-            )
-            return False
         now = time.monotonic()
         if now >= next_log_at:
             log.info(
@@ -1601,7 +1581,6 @@ async def _wait_for_session_drain(binding: GatewaySessionBinding, drain_timeout_
             )
             next_log_at = now + 1.0
         await asyncio.sleep(0.05)
-    return True
 
 
 def _metric_label(value: str) -> str:

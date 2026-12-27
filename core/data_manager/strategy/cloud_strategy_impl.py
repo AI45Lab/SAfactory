@@ -364,33 +364,18 @@ class CloudStrategy(StorageStrategy):
         if self.initialized:
             return
 
-        db_uris = {
-            name: os.getenv(name, "").strip()
-            for name in (
-                "WT_SDK_LANDING_DB_URI",
-                "WT_SDK_SERVING_DB_URI",
-                "WT_SDK_ENV_CONFIG_DB_URI",
-            )
-        }
-        missing = [name for name, uri in db_uris.items() if not uri]
-        if missing:
-            raise RuntimeError(
-                "Cloud storage requires a non-empty value for "
-                + ", ".join(missing)
-            )
-
         os.environ.setdefault("AWS_EC2_METADATA_DISABLED", "true")
         _load_wt_sdk()
 
-        # 1. Initialize WTGatewayClient
+        # Let the SDK resolve database defaults and deployment overrides for both processes.
         config = GatewayConfig(
             dldb_model=self.dldb_model,
             enable_dldb_timing_logs=self.enable_dldb_timing_logs,
             dldb_metrics_log_path=self.dldb_metrics_log_path,
         )
         # Existing callers may explicitly override Landing only.
-        config.tables.landing_db_uri = self.db_url or db_uris["WT_SDK_LANDING_DB_URI"]
-        config.tables.serving_db_uri = db_uris["WT_SDK_SERVING_DB_URI"]
+        if self.db_url:
+            config.tables.landing_db_uri = self.db_url
         if self.landing_table:
             config.tables.landing_table = self.landing_table
         self.landing_table = config.tables.landing_table
@@ -415,7 +400,6 @@ class CloudStrategy(StorageStrategy):
         try:
             self.env_manager = EnvConfigManager(
                 table_name=self.env_config_table,
-                db_uri=db_uris["WT_SDK_ENV_CONFIG_DB_URI"],
                 dldb_model=self.dldb_model,
                 enable_dldb_timing_logs=self.enable_dldb_timing_logs,
                 dldb_metrics_log_path=self.dldb_metrics_log_path,
