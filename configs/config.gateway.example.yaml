@@ -39,14 +39,6 @@ telemetry:
   async_cloud_writes: true
   writer_count: 1
 
-request_log:
-  enabled: true
-  path: logs/gateway_requests.jsonl
-  max_bytes: 104857600
-  backup_count: 5
-  # 0 means unlimited body capture so agent prompts and streamed LLM output are not truncated.
-  body_limit_bytes: 0
-
 llm_routes:
   YOUR_ROUTE_KEY:
     base_url: http://YOUR_LLM_HOST/v1
