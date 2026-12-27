@@ -78,6 +78,11 @@ agents:
     env:
       OPENAI_BASE_URL: {{gateway_url}}
       OPENAI_API_KEY: "${OPENAI_API_KEY:-EMPTY}"
+      # 镜像模式（agent_source: image）会移除 container_binary_path，Harbor 就不再
+      # 自动注入这三个变量，这里显式写出；挂载模式下与 Harbor 注入的值相同。
+      OPENCODE_DISABLE_AUTOUPDATE: "1"
+      OPENCODE_DISABLE_LSP_DOWNLOAD: "1"
+      OPENCODE_DISABLE_MODELS_FETCH: "1"
       HTTP_PROXY: ""
       HTTPS_PROXY: ""
       http_proxy: ""
