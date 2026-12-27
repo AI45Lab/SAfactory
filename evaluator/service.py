@@ -13,7 +13,6 @@ from evaluator.eval_types import (
     EvalStatus,
     Trajectory,
 )
-from evaluator.trajectory_reader import TrajectoryReader
 
 log = logging.getLogger("evaluator.service")
 
@@ -33,11 +32,9 @@ class EvaluationService:
     def __init__(
         self,
         *,
-        trajectory_reader: TrajectoryReader | None,
         backend: RuleEvaluationBackend,
         max_concurrency: int = 64,
     ) -> None:
-        self.trajectory_reader = trajectory_reader
         self.backend = backend
         self.max_concurrency = max(1, int(max_concurrency or 1))
         self._sem = asyncio.Semaphore(self.max_concurrency)
@@ -62,17 +59,8 @@ class EvaluationService:
                 eval_id=spec.eval_id,
             )
 
-            with trace.span("read_trajectory"):
-                trajectory = await self._read_trajectory(request)
-            trace.mark(
-                "trajectory_ready",
-                sealed=trajectory.sealed,
-                step_count=len(trajectory.steps),
-                warning_count=len(trajectory.warnings),
-            )
-
             with trace.span("rule_evaluate", eval_id=spec.eval_id):
-                final_result = await self._evaluate_rule(request, spec, trajectory)
+                final_result = await self._evaluate_rule(request, spec)
             final_result.session_id = request.session_id
 
             log.info(
@@ -99,10 +87,11 @@ class EvaluationService:
         self,
         request: EvalRequest,
         spec: EvalSpec,
-        trajectory: Trajectory,
     ) -> EvalResult:
         async with self._sem:
             try:
+                # Rule plugins expect a trajectory even when scoring only runner output.
+                trajectory = Trajectory(session_id=request.session_id)
                 return await asyncio.wait_for(
                     self.backend.evaluate(request=request, spec=spec, trajectory=trajectory),
                     timeout=spec.timeout_s,
@@ -135,8 +124,3 @@ class EvaluationService:
                     reason="rule evaluator failed",
                     error_text=str(exc),
                 )
-
-    async def _read_trajectory(self, request: EvalRequest) -> Trajectory:
-        if self.trajectory_reader is None:
-            return Trajectory(session_id=request.session_id)
-        return await self.trajectory_reader.wait_until_sealed(request.session_id)

@@ -24,16 +24,6 @@ def metadata_from_row(row: Dict[str, Any]) -> Dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def is_session_sealing_event(row: Dict[str, Any]) -> bool:
-    metadata = metadata_from_row(row)
-    return bool(
-        row.get("is_session_completed")
-        or row.get("is_terminal")
-        or metadata.get("is_session_completed")
-        or metadata.get("event_type") in NON_TRAJECTORY_EVENT_TYPES
-    )
-
-
 def is_trajectory_step(row: Dict[str, Any]) -> bool:
     metadata = metadata_from_row(row)
     event_type = metadata.get("event_type")

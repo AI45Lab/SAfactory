@@ -356,7 +356,6 @@ class SimulationFlow:
             llm_model=self.cfg.llm_model,
         )
         self.evaluation_service = build_evaluation_service(
-            trajectory_reader=None,
             max_concurrency=self.cfg.max_workers or self.cfg.warm_pool_size,
         )
         log.info("EVAL FLOW enabled: rule evaluator only")
