@@ -1,3 +1,4 @@
+# Harbor agent config 通用示例 -- Sandbox 模式，任务数据来自 S3
 environments:
   - env_name: harbor
     env_image: registry.h.pjlab.org.cn/ailab-evobox-evobox_cpu/benches:safactory-harbor-runtime-v0.25.0-opencode-mount
@@ -8,10 +9,6 @@ environments:
         type: s3
         profile: harbor-demo
       bundle_root: /work/safactory/harbor-bundle
-      profile_subdir: harbor-runtime-profile
-      shared_images_subdir: shared-images
-      image_load_mode: task
       harbor_template: /opt/safactory-harbor/templates/harbor_template.s3.sandbox.yaml
-      reward_source: runner
-      reward_key: reward
-      timeout_s: 1800
+      # 自定义 verifier 位于 <bundle_root>/bin 时置 true，runner 会把该目录加入 Harbor 的 PYTHONPATH。
+      harbor_bin_on_pythonpath: true
