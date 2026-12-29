@@ -58,8 +58,10 @@ SANDBOX_DOCKER_SOCKET = Path("/var/run/docker.sock")
 # Profile subdirectory under <bundle_root>/<task_id>/; configurable per run so an
 # upstream layout change does not require touching the runner.
 DEFAULT_PROFILE_SUBDIR = "harbor-runtime-profile"
-# Shared-image directory under <bundle_root>/ (the delivery layout).
+# Shared-image directory under <bundle_root>/ (the delivery layout). The alias
+# set must match s3/input_storage.py SHARED_IMAGE_SEGMENTS.
 DEFAULT_SHARED_SUBDIR = "shared-images"
+SHARED_IMAGE_SEGMENTS = frozenset({"shared-images", "shared_images"})
 # The bundle ships its own loader; the runner delegates image loading to
 # bin/load_image.py --task <task_id> --root <bundle_root>, which resolves
 # everything the task needs (e.g. the merged PJ collections, whose load_image.py
@@ -597,10 +599,9 @@ def resolve_run_spec(request: dict[str, Any]) -> RunSpec:
     profile_subdir = _path_segment(
         params.get("profile_subdir", DEFAULT_PROFILE_SUBDIR), "profile_subdir"
     )
-    shared_images_subdir = _path_segment(
-        params.get("shared_images_subdir", DEFAULT_SHARED_SUBDIR),
-        "shared_images_subdir",
-    )
+    shared_images_subdir = params.get("shared_images_subdir", DEFAULT_SHARED_SUBDIR)
+    if not isinstance(shared_images_subdir, str) or shared_images_subdir not in SHARED_IMAGE_SEGMENTS:
+        raise ValueError("shared_images_subdir must be shared-images or shared_images")
     image_load_mode = params.get("image_load_mode")
     if image_load_mode is not None and image_load_mode != "task":
         raise RuntimeError(
@@ -1682,7 +1683,6 @@ def _preparation_metrics(spec: RunSpec) -> dict[str, Any]:
         "bundle_root": str(spec.bundle_root),
         "task_path": str(spec.task_path),
         "image_load_mode": "task",
-        "agent_source": spec.agent_source,
         "image_load_log_path": str(spec.image_load_log_path),
         "preparation_receipt_path": str(spec.preparation_path),
     }

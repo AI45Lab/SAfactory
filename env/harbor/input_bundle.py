@@ -41,6 +41,9 @@ TASK_ARCHIVE_NAMES = (
 MAX_PLAN_BYTES = 8 * 1024 * 1024
 MAX_PAYLOAD_MEMBERS = 100_000
 BLOCK_SIZE = 1024 * 1024
+# Shared-image directory names accepted under <bundle_root>/. Must match
+# s3/input_storage.py SHARED_IMAGE_SEGMENTS.
+SHARED_IMAGE_SEGMENTS = frozenset({"shared-images", "shared_images"})
 
 
 class InputBundleError(RuntimeError):
@@ -48,7 +51,7 @@ class InputBundleError(RuntimeError):
 
 
 def _segment(value: str) -> str:
-    if (not isinstance(value, str) or not value or value in {"bin", "shared-images", "shared_images"}
+    if (not isinstance(value, str) or not value or value == "bin" or value in SHARED_IMAGE_SEGMENTS
             or value != value.strip() or value.startswith(("-", ".")) or any(c in value for c in "/\\:")
             or any(ord(c) < 32 or ord(c) == 127 for c in value)):
         raise InputBundleError("invalid task identity")
@@ -72,7 +75,7 @@ def resolve_archive_path(task_id: str, archive: str) -> str:
             parts.pop()
         else:
             parts.append(part)
-    if len(parts) < 2 or parts[0] not in {task_id, "shared-images", "shared_images"}:
+    if len(parts) < 2 or (parts[0] != task_id and parts[0] not in SHARED_IMAGE_SEGMENTS):
         raise InputBundleError("archive is outside task dependencies")
     return "/".join(parts)
 

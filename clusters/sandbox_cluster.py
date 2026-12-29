@@ -21,14 +21,13 @@ from manager.simulation_config import _build_sandbox_network_policy, _normalize_
 from manager.types import PoolEntry
 
 from .base import ClusterBackend, RuntimeConfigurationError
+from s3.input_storage import DEFAULT_SHARED_IMAGE_SEGMENT, SHARED_IMAGE_SEGMENTS
 
 log = logging.getLogger("clusters.sandbox_cluster")
 
-SHARED_IMAGES_SEGMENTS = frozenset({"shared-images", "shared_images"})
-
 
 def _validate_harbor_s3_volumes(
-    bundle_root: Any, cfg: Mapping[str, Any], shared_segment: str = "shared-images",
+    bundle_root: Any, cfg: Mapping[str, Any], shared_segment: str = DEFAULT_SHARED_IMAGE_SEGMENT,
 ) -> None:
     root = PurePosixPath(bundle_root) if isinstance(bundle_root, str) else PurePosixPath()
     if (
@@ -74,8 +73,8 @@ def _resolve_harbor_volumes(
             raise RuntimeConfigurationError("env_params.bundle_volumes requires a Harbor S3 bundle_source")
         return dict(cfg)
     root = env_params.get("bundle_root")
-    shared_segment = env_params.get("shared_images_subdir", "shared-images")
-    if not isinstance(shared_segment, str) or shared_segment not in SHARED_IMAGES_SEGMENTS:
+    shared_segment = env_params.get("shared_images_subdir", DEFAULT_SHARED_IMAGE_SEGMENT)
+    if not isinstance(shared_segment, str) or shared_segment not in SHARED_IMAGE_SEGMENTS:
         raise RuntimeConfigurationError(
             "env_params.shared_images_subdir must be shared-images or shared_images"
         )

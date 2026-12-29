@@ -33,9 +33,13 @@ MAX_RECEIPT_BYTES = 8192
 _MAX_INPUT_OBJECTS = 2048
 _INPUT_PYTHON = "/opt/harbor-env/bin/python"
 _INPUT_SCRIPT = "/opt/safactory-harbor/input_bundle.py"
+# Canonical shared-image directory names under <bundle_root>/. The standalone
+# env/harbor/runner.py and env/harbor/input_bundle.py mirror this constant.
+DEFAULT_SHARED_IMAGE_SEGMENT = "shared-images"
+SHARED_IMAGE_SEGMENTS = frozenset({"shared-images", "shared_images"})
 _RESERVED_SEGMENTS = frozenset(
-    {"bin", "shared-images", "shared_images", "images", "payload.tar", "image-lock.json"}
-)
+    {"bin", "images", "payload.tar", "image-lock.json"}
+) | SHARED_IMAGE_SEGMENTS
 
 DOWNLOAD_STDERR_CODES = {
     "input object is missing": "object_missing",
@@ -263,7 +267,7 @@ class RootPolicy:
 def parse_bundle_request(env_params: Mapping[str, Any], *, runtime: str) -> BundleRequest:
     params = env_params if isinstance(env_params, Mapping) else {}
     source = params.get("bundle_source")
-    shared_images_subdir = params.get("shared_images_subdir", "shared-images")
+    shared_images_subdir = params.get("shared_images_subdir", DEFAULT_SHARED_IMAGE_SEGMENT)
     # image_load_mode is retired; only task mode exists. A stale "task" value is
     # accepted, anything else is rejected.
     image_load_mode = params.get("image_load_mode", "task")
@@ -271,7 +275,8 @@ def parse_bundle_request(env_params: Mapping[str, Any], *, runtime: str) -> Bund
         not isinstance(source, dict) or set(source) != {"type", "profile"}
         or source.get("type") != "s3" or not isinstance(source.get("profile"), str)
         or image_load_mode != "task"
-        or shared_images_subdir not in {"shared-images", "shared_images"}
+        or not isinstance(shared_images_subdir, str)
+        or shared_images_subdir not in SHARED_IMAGE_SEGMENTS
     ):
         raise InputPreparationError("request", "invalid_s3_bundle_source")
     dataset = params.get("dataset")
