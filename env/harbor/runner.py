@@ -58,24 +58,18 @@ SANDBOX_DOCKER_SOCKET = Path("/var/run/docker.sock")
 # Profile subdirectory under <bundle_root>/<task_id>/; configurable per run so an
 # upstream layout change does not require touching the runner.
 DEFAULT_PROFILE_SUBDIR = "harbor-runtime-profile"
-# Shared-image directory under <bundle_root>/, passed to load_shared_images.py.
-# Upstream bundles disagree on the name (_runtime vs shared-images), so it is
-# configurable; the default matches the original self-describing layout.
-DEFAULT_SHARED_SUBDIR = "_runtime"
-# The bundle ships its own loaders; the runner delegates image loading to them.
-# image_load_mode picks which of them run:
-#   legacy - bin/load_shared_images.py (whole <shared_images_subdir>) then
-#            bin/load_image.py; both scripts are required (original layout).
-#   task   - only bin/load_image.py --task <task_id> --root <bundle_root>; the
-#            bundle's single loader resolves everything the task needs (e.g. the
-#            merged PJ collections, whose load_image.py dispatches per task to
-#            the source batch loader).
-IMAGE_LOAD_MODES = {
-    "legacy": ("load_shared_images.py", "load_image.py"),
-    "task": ("load_image.py",),
-}
-DEFAULT_IMAGE_LOAD_MODE = "legacy"
-BUNDLE_LOADERS = IMAGE_LOAD_MODES[DEFAULT_IMAGE_LOAD_MODE]
+# Shared-image directory under <bundle_root>/ (the delivery layout).
+DEFAULT_SHARED_SUBDIR = "shared-images"
+# The bundle ships its own loader; the runner delegates image loading to
+# bin/load_image.py --task <task_id> --root <bundle_root>, which resolves
+# everything the task needs (e.g. the merged PJ collections, whose load_image.py
+# dispatches per task to the source batch loader).
+BUNDLE_LOADERS = ("load_image.py",)
+# Runner-side cap on one `harbor run`; deliberately far above any per-task
+# budget. The real limit comes from the outer layers: sandbox.command_timeout_s /
+# lifecycle_minutes, the launcher's --agent-start-timeout-s, and the job
+# template's agent/verifier timeouts.
+DEFAULT_TIMEOUT_S = 86400
 CANCELLATION_GRACE_S = 30.0
 CANCELLATION_POLL_S = 1.0
 LOAD_TIMEOUT_S = 1800
@@ -208,7 +202,7 @@ def resolve_task_record(
 ) -> TaskRecord:
     """Locate one task by convention: <bundle_root>/<task_id>/<profile_subdir>.
 
-    ``loaders`` are the bin/ scripts the selected image_load_mode will run.
+    ``loaders`` are the bin/ scripts image loading will run (bin/load_image.py).
     """
     task_id = _path_segment(task_id, "dataset.task_id")
     profile_subdir = _path_segment(profile_subdir, "profile_subdir")
@@ -306,47 +300,35 @@ def _docker(env: dict[str, str], *args: str, timeout: int = INSPECT_TIMEOUT_S) -
 
 
 def load_task_images(spec: RunSpec, docker_env: dict[str, str]) -> None:
-    """Delegate image loading to the bundle's own loader scripts.
+    """Delegate image loading to the bundle's own loader script.
 
-    legacy mode runs bin/load_shared_images.py (shared <bundle>/_runtime archives)
-    and then bin/load_image.py (per-task archives); task mode runs only
-    bin/load_image.py, which must load every image the task needs. The scripts
-    handle gzip streaming, pre.tar/post.tar inner archives, and overlay max-depth
-    flatten-import. The runner only wires them to this episode's daemon via
-    DOCKER_HOST (already set in docker_env) and runs them isolated (-I) because the
-    bundle is untrusted data.
+    bin/load_image.py --root <bundle_root> --task <task_id> must load every
+    image the task needs. The script handles gzip streaming, pre.tar/post.tar
+    inner archives, and overlay max-depth flatten-import. The runner only wires
+    it to this episode's daemon via DOCKER_HOST (already set in docker_env) and
+    runs it isolated (-I) because the bundle is untrusted data.
     """
-    all_args = {
-        "load_shared_images.py": [
-            "--runtime-dir",
-            str(spec.bundle_root / spec.shared_images_subdir),
-        ],
-        "load_image.py": ["--root", str(spec.bundle_root), "--task", spec.task_id],
-    }
-    loader_args = {
-        name: all_args[name] for name in IMAGE_LOAD_MODES[spec.image_load_mode]
-    }
-    for name in loader_args:
-        if not (spec.bundle_root / "bin" / name).is_file():
-            raise ValueError(f"bundle loader missing: bin/{name}")
+    name = "load_image.py"
+    args = ["--root", str(spec.bundle_root), "--task", spec.task_id]
+    script = spec.bundle_root / "bin" / name
+    if not script.is_file():
+        raise ValueError(f"bundle loader missing: bin/{name}")
     spec.image_load_log_path.parent.mkdir(parents=True, exist_ok=True)
     with spec.image_load_log_path.open("ab") as log:
-        for name, args in loader_args.items():
-            script = spec.bundle_root / "bin" / name
-            completed = subprocess.run(
-                [sys.executable, "-I", str(script), *args],
-                env=docker_env,
-                stdin=subprocess.DEVNULL,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                check=False,
-                timeout=LOAD_TIMEOUT_S,
+        completed = subprocess.run(
+            [sys.executable, "-I", str(script), *args],
+            env=docker_env,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            check=False,
+            timeout=LOAD_TIMEOUT_S,
+        )
+        if completed.returncode:
+            raise RuntimeError(
+                f"{name} failed with status {completed.returncode}; "
+                f"see {spec.image_load_log_path}"
             )
-            if completed.returncode:
-                raise RuntimeError(
-                    f"{name} failed with status {completed.returncode}; "
-                    f"see {spec.image_load_log_path}"
-                )
 
 
 @dataclass(frozen=True)
@@ -362,7 +344,6 @@ class RunSpec:
     template_path: Path
     runtime_env: tuple[tuple[str, str], ...] = ()
     shared_images_subdir: str = DEFAULT_SHARED_SUBDIR
-    image_load_mode: str = DEFAULT_IMAGE_LOAD_MODE
     harbor_bin_on_pythonpath: bool = False
 
     @property
@@ -435,6 +416,8 @@ class NestedDocker:
             **_docker_env(dict(os.environ)),
             "DOCKER_HOST": self.docker_host,
             "HARBOR_TELEMETRY": "0",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONUNBUFFERED": "1",
         }
 
         # The host or Kata platform owns this daemon and its socket.
@@ -618,15 +601,14 @@ def resolve_run_spec(request: dict[str, Any]) -> RunSpec:
         params.get("shared_images_subdir", DEFAULT_SHARED_SUBDIR),
         "shared_images_subdir",
     )
-    image_load_mode = _clean_text(
-        params.get("image_load_mode", DEFAULT_IMAGE_LOAD_MODE), "image_load_mode"
-    )
-    if image_load_mode not in IMAGE_LOAD_MODES:
-        raise ValueError(
-            "image_load_mode must be one of: " + ", ".join(sorted(IMAGE_LOAD_MODES))
+    image_load_mode = params.get("image_load_mode")
+    if image_load_mode is not None and image_load_mode != "task":
+        raise RuntimeError(
+            "image_load_mode is no longer configurable; bundles are always loaded "
+            "with bin/load_image.py (task mode). Remove image_load_mode from env_params."
         )
     task_record = resolve_task_record(
-        task_id, bundle_root, profile_subdir, IMAGE_LOAD_MODES[image_load_mode]
+        task_id, bundle_root, profile_subdir, BUNDLE_LOADERS
     )
     harbor_bin_on_pythonpath = params.get("harbor_bin_on_pythonpath", False)
     if type(harbor_bin_on_pythonpath) is not bool:
@@ -648,7 +630,7 @@ def resolve_run_spec(request: dict[str, Any]) -> RunSpec:
     ).rstrip("/")
 
     reward_key = _required_text(params.get("reward_key", "reward"), "reward_key")
-    timeout_s = int(params.get("timeout_s", 900))
+    timeout_s = int(params.get("timeout_s", DEFAULT_TIMEOUT_S))
     if timeout_s <= 0:
         raise RuntimeError("timeout_s must be positive")
     result_path_text = os.environ.get(RESULT_PATH_ENV, "").strip()
@@ -676,7 +658,6 @@ def resolve_run_spec(request: dict[str, Any]) -> RunSpec:
         template_path=resolve_template_path(harbor_template),
         runtime_env=runtime_env,
         shared_images_subdir=shared_images_subdir,
-        image_load_mode=image_load_mode,
         harbor_bin_on_pythonpath=harbor_bin_on_pythonpath,
     )
 
@@ -1700,7 +1681,8 @@ def _preparation_metrics(spec: RunSpec) -> dict[str, Any]:
         "task_id": spec.task_id,
         "bundle_root": str(spec.bundle_root),
         "task_path": str(spec.task_path),
-        "image_load_mode": spec.image_load_mode,
+        "image_load_mode": "task",
+        "agent_source": spec.agent_source,
         "image_load_log_path": str(spec.image_load_log_path),
         "preparation_receipt_path": str(spec.preparation_path),
     }

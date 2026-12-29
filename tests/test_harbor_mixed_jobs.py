@@ -34,13 +34,13 @@ def _block(task_idx, env_num=1):
     return {"env_name": "harbor", "env_num": env_num, "task_idx": task_idx, "env_params": {}}
 
 
-def _sandbox_cfg():
+def _sandbox_cfg(shared_segment="shared-images"):
     def mount(sub_path, mount_path, read_only):
         return {"name": "project-default-afs", "subPath": sub_path, "mountPath": mount_path, "readOnly": read_only}
 
     return {"result_artifact_root": "/sandbox-data/results", "volumes": [
         mount("default/bin", f"{ROOT}/bin", True),
-        mount("default/shared-images", f"{ROOT}/shared-images", True),
+        mount(f"default/{shared_segment}", f"{ROOT}/{shared_segment}", True),
         mount("results", "/sandbox-data/results", False),
     ]}
 
@@ -74,6 +74,34 @@ def test_group_id_separates_blocks_and_is_shared_by_replicas():
 def test_bundle_volumes_replace_only_input_mounts(overrides, expected):
     params = {"bundle_source": S3, "bundle_root": ROOT, "bundle_volumes": overrides}
     assert _sub_paths(_resolve_harbor_volumes(_sandbox_cfg(), "harbor", params)) == expected
+
+
+@pytest.mark.parametrize(("overrides", "expected"), [
+    ({"bin": "a/bin", "shared_images": "a/shared_images"},
+     ["a/bin", "a/shared_images", "results"]),
+    (None, ["default/bin", "default/shared_images", "results"]),
+])
+def test_bundle_volumes_accept_shared_images_underscore_mount(overrides, expected):
+    params = {
+        "bundle_source": S3, "bundle_root": ROOT,
+        "shared_images_subdir": "shared_images", "bundle_volumes": overrides,
+    }
+    cfg = _sandbox_cfg("shared_images")
+    assert _sub_paths(_resolve_harbor_volumes(cfg, "harbor", params)) == expected
+
+
+@pytest.mark.parametrize(("cfg_segment", "param_segment"), [
+    ("shared_images", "shared-images"),
+    ("shared-images", "shared_images"),
+    ("shared-images", "other"),
+    ("shared_images", None),
+])
+def test_bundle_volumes_reject_shared_segment_mismatch(cfg_segment, param_segment):
+    params = {"bundle_source": S3, "bundle_root": ROOT, "bundle_volumes": OVERRIDE}
+    if param_segment is not None:
+        params["shared_images_subdir"] = param_segment
+    with pytest.raises(RuntimeConfigurationError):
+        _resolve_harbor_volumes(_sandbox_cfg(cfg_segment), "harbor", params)
 
 
 @pytest.mark.parametrize(("env_name", "params"), [

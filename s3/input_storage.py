@@ -34,7 +34,7 @@ _MAX_INPUT_OBJECTS = 2048
 _INPUT_PYTHON = "/opt/harbor-env/bin/python"
 _INPUT_SCRIPT = "/opt/safactory-harbor/input_bundle.py"
 _RESERVED_SEGMENTS = frozenset(
-    {"bin", "shared-images", "images", "payload.tar", "image-lock.json"}
+    {"bin", "shared-images", "shared_images", "images", "payload.tar", "image-lock.json"}
 )
 
 DOWNLOAD_STDERR_CODES = {
@@ -263,11 +263,15 @@ class RootPolicy:
 def parse_bundle_request(env_params: Mapping[str, Any], *, runtime: str) -> BundleRequest:
     params = env_params if isinstance(env_params, Mapping) else {}
     source = params.get("bundle_source")
+    shared_images_subdir = params.get("shared_images_subdir", "shared-images")
+    # image_load_mode is retired; only task mode exists. A stale "task" value is
+    # accepted, anything else is rejected.
+    image_load_mode = params.get("image_load_mode", "task")
     if (
         not isinstance(source, dict) or set(source) != {"type", "profile"}
         or source.get("type") != "s3" or not isinstance(source.get("profile"), str)
-        or params.get("image_load_mode") != "task"
-        or params.get("shared_images_subdir", "shared-images") != "shared-images"
+        or image_load_mode != "task"
+        or shared_images_subdir not in {"shared-images", "shared_images"}
     ):
         raise InputPreparationError("request", "invalid_s3_bundle_source")
     dataset = params.get("dataset")
@@ -287,7 +291,7 @@ def parse_bundle_request(env_params: Mapping[str, Any], *, runtime: str) -> Bund
         profile_subdir=profile_subdir,
         bundle_root=bundle_root,
         image_load_mode="task",
-        shared_images_subdir="shared-images",
+        shared_images_subdir=shared_images_subdir,
     )
 
 
