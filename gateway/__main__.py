@@ -35,9 +35,8 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--config",
         required=True,
         help=(
-            "Path to the gateway YAML/JSON config file. All runtime settings "
-            "such as listen address, storage, telemetry, and LLM routes are "
-            "loaded from this file."
+            "Path to the gateway YAML/JSON config file for the listen port, "
+            "storage, telemetry, and LLM routes."
         ),
     )
     return parser.parse_args(argv)
@@ -89,7 +88,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     cfg = load_gateway_config(args.config)
     uvicorn.run(
         create_app(cfg),
-        host=cfg.listen_host,
+        host="0.0.0.0",
         port=cfg.listen_port,
         reload=False,
         log_config=None,

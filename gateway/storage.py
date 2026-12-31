@@ -227,8 +227,9 @@ class GatewayStorage:
             "finish_reason": record.finish_reason,
             "client_cancelled": record.client_cancelled,
             "upstream_cancelled": record.upstream_cancelled,
-            "redaction_policy": record.redaction_policy,
-            "payload_sampled": record.payload_sampled,
+            # Preserve the metadata schema for consumers of existing trajectories.
+            "redaction_policy": "none",
+            "payload_sampled": True,
             "llm_step_index": record.llm_step_index,
             "is_truncated": record.is_truncated,
             "is_session_completed": record.is_session_completed,
@@ -249,9 +250,6 @@ def _cloud_anthropic_payloads(
         # error text (e.g. "null") exactly as telemetry captured it.
         "response": response if isinstance(response, (dict, list)) else record.response,
     }
-    if not record.payload_sampled:
-        return None, None, meta
-
     errors = {}
     try:
         if not isinstance(request, dict) or "messages" not in request:

@@ -580,10 +580,6 @@ def load_simulation_run_config(args: Any) -> SimulationRunConfig:
         rebuild_table=bool(args.rebuild_table),
         resume=resume,
         resume_clean_files_root=resume_clean_files_root,
-        confirm_cloud_delete_job_id=str(
-            getattr(args, "confirm_cloud_delete_job_id", "") or ""
-        ).strip(),
-        confirm_production=bool(getattr(args, "confirm_production", False)),
         enable_buffer=bool(args.enable_buffer),
         buffer_size=int(args.buffer_size),
         flush_interval=float(args.flush_interval),

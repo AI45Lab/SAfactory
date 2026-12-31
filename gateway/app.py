@@ -27,12 +27,14 @@ from gateway.inference_forwarder import (
 from gateway.llm_router import LLMRouteTarget, LLMRouter
 from gateway.model_route_api import install_model_route_api
 from gateway.models import GatewayRequestContext, GatewaySessionBinding
-from gateway.request_logger import GatewayRequestLogger
 from gateway.session_resolver import SessionResolutionError, SessionResolver
 from gateway.storage import GatewayStorage
 from gateway.telemetry import StreamTelemetryStats, TelemetryRecorder
 
 log = logging.getLogger("gateway.app")
+
+_SESSION_CLOSE_TIMEOUT_S = 90.0
+_SESSION_CLOSE_RETRY_AFTER_S = 10
 
 
 def _without_beta_query(query: str) -> str | None:
@@ -62,11 +64,9 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
         app.state.gateway_storage = storage or await GatewayStorage.from_config(cfg)
         log.info("Gateway storage init complete")
         app.state.gateway_router = LLMRouter(cfg)
-        app.state.gateway_admission = AdmissionController(cfg)
+        app.state.gateway_admission = AdmissionController()
         app.state.gateway_forwarder = InferenceForwarder(cfg)
         app.state.gateway_resolver = SessionResolver(cfg)
-        app.state.gateway_request_logger = GatewayRequestLogger(cfg)
-        app.state.gateway_request_logger.start()
         app.state.gateway_telemetry = TelemetryRecorder(cfg, app.state.gateway_storage)
         app.state.gateway_stream_finalize_tasks: set[asyncio.Task[None]] = set()
         app.state.gateway_session_close_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
@@ -89,12 +89,11 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
             )
             await _shutdown_session_close_tasks(
                 app.state.gateway_session_close_tasks,
-                cfg.session_close_timeout_s,
+                _SESSION_CLOSE_TIMEOUT_S,
             )
             log.info("Gateway drain complete; stopping telemetry and clients")
             await app.state.gateway_telemetry.stop()
             await app.state.gateway_forwarder.close()
-            app.state.gateway_request_logger.close()
             await app.state.gateway_storage.close()
             log.info("Gateway shutdown complete")
 
@@ -103,10 +102,7 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
         version="0.2.0",
         lifespan=lifespan,
     )
-    configured_root = cfg.base_session_path.rstrip("/")
-    standard_openai_root = _standard_openai_root(configured_root)
-    job_api_root = configured_root.removesuffix("/sessions") or "/v1"
-    session_root = f"{job_api_root}/jobs/{{job_id:path}}/sessions"
+    session_root = "/v1/jobs/{job_id:path}/sessions"
     install_model_route_api(app, cfg)
 
     async def handle_inference_request(
@@ -137,7 +133,6 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
         forwarder: InferenceForwarder = request.app.state.gateway_forwarder
         telemetry: TelemetryRecorder = request.app.state.gateway_telemetry
         storage: GatewayStorage = request.app.state.gateway_storage
-        request_logger: GatewayRequestLogger = request.app.state.gateway_request_logger
 
         try:
             with trace.span("parse_request_json"):
@@ -206,7 +201,7 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
                     is_stream=ctx.is_stream,
                 )
             with trace.span("admission_acquire"):
-                step_index = await admission.acquire_request(ctx, binding, target)
+                step_index = await admission.acquire_request(ctx, binding)
             ctx = replace(ctx, llm_step_index=step_index)
             trace.update_context(
                 llm_step_index=step_index,
@@ -238,8 +233,6 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
                 if endpoint == "messages"
                 else forwarder.build_upstream_headers(target, session_id=ctx.session_id)
             )
-            with trace.span("request_log_write"):
-                await request_logger.log_request(ctx, binding, target, payload)
             if ctx.is_stream:
                 log.info(
                     "Gateway upstream stream open begin: request_id=%s route_model=%s endpoint=%s",
@@ -280,7 +273,6 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
                         payload=payload,
                         router=router,
                         telemetry=telemetry,
-                        request_logger=request_logger,
                         admission=admission,
                         request_headers=headers,
                         trace=trace,
@@ -322,16 +314,6 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
                 result.upstream_latency_ms,
                 latency_ms,
             )
-            with trace.span("request_log_response"):
-                await request_logger.log_response(
-                    ctx,
-                    binding,
-                    target,
-                    status_code=result.status_code,
-                    response_body=result.body,
-                    latency_ms=latency_ms,
-                    upstream_latency_ms=result.upstream_latency_ms,
-                )
             with trace.span("router_mark_success"):
                 await router.mark_route_result(
                     target,
@@ -381,20 +363,6 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
             if target is not None:
                 with trace.span("router_mark_failure"):
                     await router.mark_route_result(target, False, latency_ms, status_code)
-            with trace.span("request_log_error"):
-                await request_logger.log_error(
-                    endpoint=endpoint,
-                    path_session_id=path_session_id,
-                    request_body=payload,
-                    error_body=error_body,
-                    error_text=str(exc),
-                    status_code=status_code,
-                    latency_ms=latency_ms,
-                    upstream_latency_ms=upstream_latency_ms,
-                    ctx=ctx,
-                    binding=binding,
-                    target=target,
-                )
             if ctx is not None and binding is not None and ctx.llm_step_index is not None:
                 with trace.span("telemetry_enqueue_failure"):
                     await telemetry.enqueue_failure(
@@ -676,7 +644,6 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
                     binding=binding,
                     resolver=resolver,
                     telemetry=telemetry,
-                    cfg=cfg,
                 ),
                 name=f"gateway-session-close-{session_id}",
             )
@@ -705,7 +672,7 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
                     "status": "closing",
                     "completion_mode": binding.close_completion_mode or completion_mode,
                 },
-                headers={"Retry-After": str(cfg.session_close_retry_after_s)},
+                headers={"Retry-After": str(_SESSION_CLOSE_RETRY_AFTER_S)},
             )
         return JSONResponse(
             {
@@ -807,12 +774,12 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
         methods=["POST"],
     )
     app.add_api_route(
-        f"{standard_openai_root}/chat/completions",
+        "/v1/chat/completions",
         handle_standard_chat_completions,
         methods=["POST"],
     )
     app.add_api_route(
-        f"{standard_openai_root}/responses",
+        "/v1/responses",
         handle_standard_responses,
         methods=["POST"],
     )
@@ -1060,7 +1027,6 @@ async def _stream_and_finalize(
     payload: dict[str, Any],
     router: LLMRouter,
     telemetry: TelemetryRecorder,
-    request_logger: GatewayRequestLogger,
     admission: AdmissionController,
     request_headers: dict[str, str],
     trace: PerfTrace,
@@ -1076,9 +1042,10 @@ async def _stream_and_finalize(
     stream_response_body: dict[str, Any] = {}
     stream_metadata_buffer = b""
     stream_choice_states: dict[int, dict[str, Any]] = {}
-    stream_text_parts: list[str] = []
-    stream_total_bytes = 0
-    stream_capture = request_logger.new_stream_capture()
+    # Some upstreams (including the RL proxy) return JSON even for stream=true.
+    # Forward the original bytes and use the actual response format for telemetry.
+    is_json = opened.media_type.partition(";")[0].strip().lower() == "application/json"
+    stream_bytes = bytearray()
 
     try:
         log.info(
@@ -1091,10 +1058,8 @@ async def _stream_and_finalize(
         trace.mark("stream_proxy_start", status_code=opened.status_code)
         async for chunk in opened.response.content.iter_any():
             if chunk:
-                stream_capture.append(chunk)
-                stream_total_bytes += len(chunk)
-                if ctx.endpoint != "messages":
-                    stream_text_parts.append(chunk.decode("utf-8", errors="replace"))
+                if is_json or ctx.endpoint != "messages":
+                    stream_bytes.extend(chunk)
                 if first_chunk_at is None:
                     first_chunk_at = time.perf_counter()
                     log.info(
@@ -1123,6 +1088,19 @@ async def _stream_and_finalize(
                     if quota_exhausted:
                         await router.disable_api_key(target)
             yield chunk
+        # Prefer parsed events if a provider mislabeled its SSE response.
+        if is_json and not (stream_response_body or stream_choice_states):
+            try:
+                body = json.loads(stream_bytes)
+            except ValueError:
+                body = None
+            if isinstance(body, dict):
+                stream_response_body = body
+            if not stream_response_body or stream_response_body.get("error"):
+                status_code = 502
+                error_text = "upstream returned an invalid JSON completion"
+        else:
+            is_json = False
     except asyncio.CancelledError:
         if _stream_completed(stream_response_body):
             log.info(
@@ -1177,19 +1155,18 @@ async def _stream_and_finalize(
                     upstream_stream_total_ms=upstream_stream_total_ms,
                     ttft_ms=ttft_ms,
                 )
-                stream_body = stream_capture.snapshot()
-                stream_text = "".join(stream_text_parts)
-                telemetry_response_body = (
-                    _anthropic_stream_response_body_for_telemetry(stream_response_body)
-                    if ctx.endpoint == "messages"
-                    else _stream_response_body_for_telemetry(
+                if is_json:
+                    telemetry_response_body = stream_response_body
+                elif ctx.endpoint == "messages":
+                    telemetry_response_body = _anthropic_stream_response_body_for_telemetry(stream_response_body)
+                else:
+                    telemetry_response_body = _stream_response_body_for_telemetry(
                         summary=stream_response_body,
                         choice_states=stream_choice_states,
-                        stream_text=stream_text,
-                        stream_total_bytes=stream_total_bytes,
+                        stream_text=stream_bytes.decode("utf-8", errors="replace"),
+                        stream_total_bytes=output_bytes,
                         stream_truncated=False,
                     )
-                )
                 # Anthropic stays provider-native both on the wire and in the
                 # trajectory; only the SSE event framing is removed.
                 trajectory_response_text = (
@@ -1236,24 +1213,6 @@ async def _stream_and_finalize(
 
                 with trace.span("router_mark_stream_result"):
                     await router.mark_route_result(target, ok, latency_ms, status_code)
-                with trace.span("request_log_stream_response"):
-                    await request_logger.log_stream_response(
-                        ctx,
-                        binding,
-                        target,
-                        status_code=status_code,
-                        stream_body=stream_body,
-                        stream_summary=stream_response_body,
-                        latency_ms=latency_ms,
-                        upstream_latency_ms=upstream_stream_total_ms,
-                        ttft_ms=ttft_ms,
-                        output_chunk_count=chunk_count,
-                        client_cancelled=client_cancelled,
-                        upstream_cancelled=upstream_cancelled,
-                        error_text=error_text,
-                        upstream_open_latency_ms=opened.upstream_latency_ms,
-                        upstream_stream_total_ms=upstream_stream_total_ms,
-                    )
                 log.info(
                     "Gateway stream finalize complete: request_id=%s status=%d telemetry_recorded=true",
                     ctx.request_id,
@@ -1315,7 +1274,7 @@ async def _release_request_resources(
     async def release() -> None:
         if admission is not None:
             with trace.span("admission_release"):
-                await admission.release(ctx, binding, target)
+                await admission.release(ctx, binding)
         # Keep the route busy until session admission and request finalization end.
         if target is not None:
             with trace.span("route_release"):
@@ -1495,13 +1454,6 @@ async def _standard_stream_and_finalize(
         )
 
 
-def _standard_openai_root(session_root: str) -> str:
-    if session_root.endswith("/sessions"):
-        parent = session_root[: -len("/sessions")]
-        return parent or "/v1"
-    return "/v1"
-
-
 async def _wait_for_drain(app: FastAPI, drain_timeout_s: int) -> None:
     admission: AdmissionController = app.state.gateway_admission
     router: LLMRouter = app.state.gateway_router
@@ -1555,34 +1507,31 @@ async def _finalize_session_close(
     binding: GatewaySessionBinding,
     resolver: SessionResolver,
     telemetry: TelemetryRecorder,
-    cfg: GatewayConfig,
 ) -> None:
     drained = False
     telemetry_status = "timeout"
-    timeout_s = max(0.001, float(cfg.session_close_timeout_s))
     cloud_seal = binding.close_completion_mode == "seal"
-    deadline_s = timeout_s * 2 if cloud_seal else timeout_s
+    deadline_s = _SESSION_CLOSE_TIMEOUT_S * (2 if cloud_seal else 1)
 
-    async def finalize() -> bool:
-        session_drained = True
-        if cfg.close_mode == "soft_close" or cloud_seal:
-            session_drained = await _wait_for_session_drain(binding, deadline_s)
+    async def finalize() -> None:
+        # An active request can still enqueue its step. Drain before checking the writer.
+        await _wait_for_session_drain(binding)
         await telemetry.wait_for_session_flush(binding)
-        if cloud_seal and session_drained and binding.llm_step_count > binding.request_count:
+        if cloud_seal and binding.llm_step_count > binding.request_count:
             # A forward can be cancelled before it submits its trajectory to telemetry.
             raise RuntimeError(f"Missing Gateway trajectory for session {binding.session_id}")
-        return session_drained
 
     # The first window only emits a warning. Keep one close task and one final result.
     warning = None
     if cloud_seal:
         warning = asyncio.get_running_loop().call_later(
-            timeout_s, log.warning, "Gateway seal still pending after %.1fs: session_id=%s",
-            timeout_s, binding.session_id,
+            _SESSION_CLOSE_TIMEOUT_S, log.warning, "Gateway seal still pending after %.1fs: session_id=%s",
+            _SESSION_CLOSE_TIMEOUT_S, binding.session_id,
         )
     try:
-        drained = await asyncio.wait_for(finalize(), timeout=deadline_s)
-        telemetry_status = "flushed" if drained else "timeout"
+        await asyncio.wait_for(finalize(), timeout=deadline_s)
+        drained = True
+        telemetry_status = "flushed"
     except asyncio.TimeoutError:
         log.warning(
             "Gateway session close timed out: session_id=%s timeout_s=%.1f",
@@ -1619,18 +1568,9 @@ async def _shutdown_session_close_tasks(
     tasks_by_session.clear()
 
 
-async def _wait_for_session_drain(binding: GatewaySessionBinding, drain_timeout_s: float) -> bool:
-    deadline = time.monotonic() + max(0, drain_timeout_s)
+async def _wait_for_session_drain(binding: GatewaySessionBinding) -> None:
     next_log_at = 0.0
     while binding.active_request_count > 0 or binding.active_stream_count > 0:
-        if time.monotonic() >= deadline:
-            log.warning(
-                "Gateway session close drain timed out: session_id=%s active_requests=%d active_streams=%d",
-                binding.session_id,
-                binding.active_request_count,
-                binding.active_stream_count,
-            )
-            return False
         now = time.monotonic()
         if now >= next_log_at:
             log.info(
@@ -1641,7 +1581,6 @@ async def _wait_for_session_drain(binding: GatewaySessionBinding, drain_timeout_
             )
             next_log_at = now + 1.0
         await asyncio.sleep(0.05)
-    return True
 
 
 def _metric_label(value: str) -> str:
