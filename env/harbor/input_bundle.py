@@ -41,6 +41,9 @@ TASK_ARCHIVE_NAMES = (
 MAX_PLAN_BYTES = 8 * 1024 * 1024
 MAX_PAYLOAD_MEMBERS = 100_000
 BLOCK_SIZE = 1024 * 1024
+# Shared-image directory names accepted under <bundle_root>/. Must match
+# s3/input_storage.py SHARED_IMAGE_SEGMENTS.
+SHARED_IMAGE_SEGMENTS = frozenset({"shared-images", "shared_images"})
 
 
 class InputBundleError(RuntimeError):
@@ -48,7 +51,7 @@ class InputBundleError(RuntimeError):
 
 
 def _segment(value: str) -> str:
-    if (not isinstance(value, str) or not value or value in {"bin", "shared-images"}
+    if (not isinstance(value, str) or not value or value == "bin" or value in SHARED_IMAGE_SEGMENTS
             or value != value.strip() or value.startswith(("-", ".")) or any(c in value for c in "/\\:")
             or any(ord(c) < 32 or ord(c) == 127 for c in value)):
         raise InputBundleError("invalid task identity")
@@ -56,7 +59,7 @@ def _segment(value: str) -> str:
 
 
 def resolve_archive_path(task_id: str, archive: str) -> str:
-    """Resolve task-relative archives, including ../shared-images, safely."""
+    """Resolve task-relative archives, including ../shared-images and ../shared_images, safely."""
     task_id = _segment(task_id)
     if (not isinstance(archive, str) or not archive or archive.startswith("/")
             or "\\" in archive or ":" in archive
@@ -72,7 +75,7 @@ def resolve_archive_path(task_id: str, archive: str) -> str:
             parts.pop()
         else:
             parts.append(part)
-    if len(parts) < 2 or parts[0] not in {task_id, "shared-images"}:
+    if len(parts) < 2 or (parts[0] != task_id and parts[0] not in SHARED_IMAGE_SEGMENTS):
         raise InputBundleError("archive is outside task dependencies")
     return "/".join(parts)
 
@@ -162,7 +165,10 @@ def _extract_payload(
     payload: Path, task_dir: Path, check_budget: Callable[[], float],
 ) -> list[tuple[tarfile.TarInfo, Path]]:
     free_bytes = shutil.disk_usage(task_dir).free
-    members: set[PurePosixPath] = set()
+    # Temporary tolerance: some delivered tarballs repeat the same member.
+    # Record each extracted member's identity so byte-identical duplicates are
+    # skipped; anything that differs still fails as conflicting.
+    seen: dict[PurePosixPath, tuple[Any, ...]] = {}
     links: list[tuple[tarfile.TarInfo, Path]] = []
     with tarfile.open(payload, "r:*") as archive:
         for index, entry in enumerate(archive, start=1):
@@ -174,27 +180,52 @@ def _extract_payload(
                 raise InputBundleError("unsafe task payload member")
             if not relative.parts and entry.isdir():
                 continue
-            if not relative.parts or relative in members:
+            if not relative.parts:
                 raise InputBundleError("conflicting task payload member")
-            members.add(relative)
             destination = task_dir / relative
+            if relative in seen:
+                if entry.isdir():
+                    identity: tuple[Any, ...] = ("dir",)
+                elif entry.isreg():
+                    source = archive.extractfile(entry)
+                    assert source is not None
+                    digest = hashlib.sha256()
+                    size = 0
+                    with source:
+                        while chunk := source.read(BLOCK_SIZE):
+                            check_budget()
+                            size += len(chunk)
+                            digest.update(chunk)
+                    identity = ("file", size, entry.mode & 0o777, digest.hexdigest())
+                elif entry.issym() or entry.islnk():
+                    identity = ("link", entry.type, entry.linkname)
+                else:
+                    raise InputBundleError("unsupported task payload member")
+                if seen[relative] != identity:
+                    raise InputBundleError("conflicting task payload member")
+                continue
             if entry.isdir():
-                destination.mkdir(parents=True, exist_ok=True, mode=0o770)
+                destination.mkdir(parents=True, exist_ok=True, mode=0o755)
+                seen[relative] = ("dir",)
             elif entry.isreg():
                 free_bytes -= entry.size
                 if entry.size < 0 or free_bytes < 0:
                     raise InputBundleError("task payload exceeds available local space")
-                destination.parent.mkdir(parents=True, exist_ok=True, mode=0o770)
+                destination.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
                 source = archive.extractfile(entry)
                 assert source is not None
+                digest = hashlib.sha256()
                 with source, destination.open("xb") as target:
                     while chunk := source.read(BLOCK_SIZE):
                         check_budget()
+                        digest.update(chunk)
                         target.write(chunk)
-                destination.chmod(0o770 if entry.mode & 0o111 else 0o660)
+                destination.chmod(0o755 if entry.mode & 0o111 else 0o644)
+                seen[relative] = ("file", entry.size, entry.mode & 0o777, digest.hexdigest())
             elif entry.issym() or entry.islnk():
-                destination.parent.mkdir(parents=True, exist_ok=True, mode=0o770)
+                destination.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
                 links.append((entry, destination))
+                seen[relative] = ("link", entry.type, entry.linkname)
             else:
                 raise InputBundleError("unsupported task payload member")
     return links
@@ -381,7 +412,7 @@ def download_bundle(
                 if item.get("sha256") and digest.hexdigest() != item["sha256"]:
                     raise InputBundleError("downloaded object SHA-256 mismatch")
                 check_budget()
-                target.chmod(0o660)
+                target.chmod(0o644)
                 return size
             except InputBundleError:
                 raise
@@ -422,7 +453,7 @@ def download_bundle(
         if plan.get("lock_sha256") is not None and lock_sha != _digest(plan["lock_sha256"]):
             raise InputBundleError("image lock digest mismatch")
         for directory, _, _ in os.walk(task_dir, followlinks=False):
-            Path(directory).chmod(0o770)
+            Path(directory).chmod(0o755)
         # rename() can replace an empty directory published by a competing attempt.
         root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
         try:

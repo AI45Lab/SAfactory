@@ -21,11 +21,14 @@ from manager.simulation_config import _build_sandbox_network_policy, _normalize_
 from manager.types import PoolEntry
 
 from .base import ClusterBackend, RuntimeConfigurationError
+from s3.input_storage import DEFAULT_SHARED_IMAGE_SEGMENT, SHARED_IMAGE_SEGMENTS
 
 log = logging.getLogger("clusters.sandbox_cluster")
 
 
-def _validate_harbor_s3_volumes(bundle_root: Any, cfg: Mapping[str, Any]) -> None:
+def _validate_harbor_s3_volumes(
+    bundle_root: Any, cfg: Mapping[str, Any], shared_segment: str = DEFAULT_SHARED_IMAGE_SEGMENT,
+) -> None:
     root = PurePosixPath(bundle_root) if isinstance(bundle_root, str) else PurePosixPath()
     if (
         not root.is_relative_to("/work") or root == PurePosixPath("/work")
@@ -35,7 +38,7 @@ def _validate_harbor_s3_volumes(bundle_root: Any, cfg: Mapping[str, Any]) -> Non
 
     required = {
         root / "bin": True,
-        root / "shared-images": True,
+        root / shared_segment: True,
         PurePosixPath(cfg["result_artifact_root"]): False,
     }
     volumes = cfg["volumes"]
@@ -45,7 +48,7 @@ def _validate_harbor_s3_volumes(bundle_root: Any, cfg: Mapping[str, Any]) -> Non
     }
     if len(volumes) != len(required) or mounts != required:
         raise RuntimeConfigurationError(
-            "Harbor S3 volumes must mount only bundle_root/bin and bundle_root/shared-images read-only "
+            f"Harbor S3 volumes must mount only bundle_root/bin and bundle_root/{shared_segment} read-only "
             "and /sandbox-data/results read-write"
         )
     for volume in volumes:
@@ -70,20 +73,25 @@ def _resolve_harbor_volumes(
             raise RuntimeConfigurationError("env_params.bundle_volumes requires a Harbor S3 bundle_source")
         return dict(cfg)
     root = env_params.get("bundle_root")
-    _validate_harbor_s3_volumes(root, cfg)
+    shared_segment = env_params.get("shared_images_subdir", DEFAULT_SHARED_IMAGE_SEGMENT)
+    if not isinstance(shared_segment, str) or shared_segment not in SHARED_IMAGE_SEGMENTS:
+        raise RuntimeConfigurationError(
+            "env_params.shared_images_subdir must be shared-images or shared_images"
+        )
+    _validate_harbor_s3_volumes(root, cfg, shared_segment)
     if overrides is None:
         return dict(cfg)
     if not isinstance(overrides, Mapping) or set(overrides) != {"bin", "shared_images"}:
         raise RuntimeConfigurationError("env_params.bundle_volumes must contain exactly bin and shared_images")
     subpaths = {
         PurePosixPath(root, "bin"): overrides["bin"],
-        PurePosixPath(root, "shared-images"): overrides["shared_images"],
+        PurePosixPath(root, shared_segment): overrides["shared_images"],
     }
     resolved = {**cfg, "volumes": [
         {**volume, "subPath": subpaths.get(PurePosixPath(str(volume.get("mountPath") or "")), volume.get("subPath"))}
         for volume in cfg["volumes"]
     ]}
-    _validate_harbor_s3_volumes(root, resolved)
+    _validate_harbor_s3_volumes(root, resolved, shared_segment)
     return resolved
 
 

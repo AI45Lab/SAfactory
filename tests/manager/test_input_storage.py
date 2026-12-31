@@ -194,6 +194,23 @@ def test_parse_bundle_request_sandbox_and_rjob():
     assert rjob.bundle_root == "/tmp/safactory-harbor/harbor-bundle"
 
 
+def test_parse_bundle_request_accepts_missing_image_load_mode():
+    params = _env_params()
+    params.pop("image_load_mode")
+    bundle = parse_bundle_request(params, runtime="sandbox")
+    assert bundle.image_load_mode == "task"
+    assert bundle.shared_images_subdir == "shared-images"
+    assert bundle.profile_subdir == "harbor-runtime-profile"
+
+
+def test_parse_bundle_request_accepts_shared_images_underscore_spelling():
+    for runtime in ("sandbox", "rjob"):
+        bundle = parse_bundle_request(
+            _env_params(shared_images_subdir="shared_images"), runtime=runtime,
+        )
+        assert bundle.shared_images_subdir == "shared_images"
+
+
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -217,6 +234,7 @@ def test_parse_bundle_request_invalid_source(overrides):
         {"dataset": {"task_id": ""}},
         {"dataset": {"task_id": "bin"}},
         {"dataset": {"task_id": "shared-images"}},
+        {"dataset": {"task_id": "shared_images"}},
         {"dataset": {"task_id": "images"}},
         {"dataset": {"task_id": "payload.tar"}},
         {"dataset": {"task_id": "image-lock.json"}},
