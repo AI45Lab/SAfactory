@@ -28,7 +28,11 @@ tmp/
 *.local.yaml
 /gateway/config.local.boyue.yaml
 /gateway/config.local.s3.yaml
-AGENTS.md
+
+# VitePress docs site
+docs/node_modules/
+docs/.vitepress/cache/
+docs/.vitepress/dist/
 
 # Local Harbor dataset tooling
 /env/harbor/generate_vulhub_dataset.py
